@@ -1,4 +1,4 @@
-# Funciones del instalador del servicio de voz (se cargan con «. .\funciones_voz.ps1»).
+﻿# Funciones del instalador del servicio de voz (se cargan con «. .\funciones_voz.ps1»).
 # Separadas para poder probarlas sin tocar el servidor.
 
 function Agregar-RutaIA([string]$texto, [int]$Puerto = 8001) {

@@ -1,8 +1,21 @@
 # Práctica 5.3 · IA para IoT — Control por voz del Carrito IoT
 
-Aplicación web **independiente** que graba una instrucción hablada en español, la interpreta con IA
-(**Google Gemini** o **Groq**) y, después de una **confirmación explícita**, envía el comando real a la API del
-Carrito IoT en AWS. El resultado se verifica por **REST** y por un **WebSocket (WSS)** independiente.
+Aplicación web **independiente** que escucha **manos libres** instrucciones habladas en español que empiezan con
+la palabra de activación **«Carrito»**, las interpreta con IA (**Google Gemini** o **Groq**) y, después de una
+**confirmación explícita** (botón o «Carrito, confirma»), envía el comando real a la API del Carrito IoT en AWS.
+El resultado se verifica por **REST** y por un **WebSocket (WSS)** independiente.
+
+**Cómo se usa:** pulsa *Activar escucha* una vez y habla. Cada frase se detecta sola al dejar de hablar
+(no hay botón de finalizar):
+
+| Dices | Resultado |
+|---|---|
+| «Carrito, gira a la derecha» | propuesta GIRAR_DERECHA (espera confirmación) |
+| «Carrito, confirma» / «Carrito, sí» | se envía la propuesta (una orden) |
+| «Carrito, cancela» / «Carrito, no» | se descarta la propuesta |
+| «¡Detente!», «¡Alto!», «Carrito, ya no te muevas» | DETENER inmediato (parar no exige «Carrito») |
+| «Carrito, haz lo contrario de avanzar» | propuesta RETROCEDER (la IA entiende frases indirectas) |
+| conversación sin «Carrito» | se ignora (y no se consulta al modelo de chat) |
 
 - **Aplicación (GitHub Pages):** https://ximena1906.github.io/practica-5-3-ia-iot/
 - **API existente (21 APIs, sin cambios):** https://carrito-ximena.duckdns.org/docs
@@ -28,7 +41,7 @@ Usuario ─► micrófono ─► GitHub Pages (frontend/)
 
 | Capa | Archivo | Responsabilidad (una sola) |
 |---|---|---|
-| Captura | `frontend/js/audio-manager.js` | getUserMedia + MediaRecorder, MIME compatible, 8 s / 2 MB, libera pistas |
+| Captura | `frontend/js/audio-manager.js` | escucha manos libres: getUserMedia + MediaRecorder + detección de voz (VAD) con umbral adaptativo al ruido, ciclos ≤ 8 s / 2 MB, libera pistas |
 | Interpretación | `frontend/js/ai-client.js` | FormData a `/ia/voice/interpret`, timeout, errores tipificados |
 | Validación y arbitraje | `frontend/js/command-controller.js` | catálogo real, rango, confirmación, estados, STOP, desarme |
 | REST | `frontend/js/api-client.js` | contratos de la API existente (reutilizado de 5.1/5.2) |
@@ -38,7 +51,8 @@ Usuario ─► micrófono ─► GitHub Pages (frontend/)
 | Servicio auxiliar | `backend/main.py` | endpoint, autenticación, límite por usuario, CORS |
 | Proveedores | `backend/providers.py` | adaptadores Gemini / Groq intercambiables (y simulado solo para pruebas) |
 | Contrato IA | `backend/schemas.py` | Pydantic estricto y reglas propias (negación, múltiple, rango, catálogo) |
-| Audio | `backend/audio.py` | MIME + firma real, FFmpeg → WAV 16 kHz, duración real, silencio |
+| Audio | `backend/audio.py` | MIME + firma real, FFmpeg → WAV 16 kHz, duración real, silencio (ventana de 50 ms más fuerte) |
+| Activación | `backend/activacion.py` | palabra «Carrito» (tolera «carito», «karrito»…), CONFIRMAR/CANCELAR por voz, DETENER sin IA |
 
 **SOLID:** cada módulo tiene una responsabilidad (SRP). Para agregar un proveedor se crea otra clase
 `Proveedor` y se registra, sin modificar el endpoint (OCP). El endpoint depende de la interfaz `Proveedor` y
@@ -77,32 +91,35 @@ practica-5-3-ia-iot/
 | Método y ruta | Entrada | Salida |
 |---|---|---|
 | `GET /ia/voice/health` | — | proveedores configurados (sin claves), límites |
-| `POST /ia/voice/interpret` | Bearer + multipart: `proveedor`, `id_vehiculo`, `audio` (o `texto` de prueba), `duracion_ms` | `{valido, transcripcion, codigo, codigo_numero, duracion_ms, motivo, proveedor, modelo, entrada, latencia_ms, id_solicitud}` |
+| `POST /ia/voice/interpret` | Bearer + multipart: `proveedor`, `id_vehiculo`, `audio` (o `texto` de prueba), `duracion_ms`, `palabra_clave` | `{valido, transcripcion, codigo, codigo_numero, duracion_ms, motivo, intencion, activacion, proveedor, modelo, entrada, latencia_ms, id_solicitud}` · `intencion`: COMANDO, CONFIRMAR, CANCELAR o IGNORADO |
 
 Errores: `401 SIN_SESION/SESION_INVALIDA` · `413 AUDIO_GRANDE/AUDIO_LARGO` · `415 MIME_NO_PERMITIDO` ·
-`422 ENTRADA_INVALIDA/AUDIO_*` · `429 CUOTA_AGOTADA` (proveedor) o `LIMITE_LOCAL` (10/min por usuario) ·
+`422 ENTRADA_INVALIDA/AUDIO_*` · `429 CUOTA_AGOTADA` (proveedor) o `LIMITE_LOCAL` (20/min y 600/día por usuario) ·
 `502 JSON_INVALIDO/ERROR_IA` · `503 PROVEEDOR_NO_CONFIGURADO` · `504 TIMEOUT_IA`.
 
 ## 3. Frases y códigos reales del catálogo
 
+Siempre «Carrito, …» al inicio (excepto para detener).
+
 | Di, por ejemplo… | Comando | Código |
 |---|---|---|
-| «avanza», «ve hacia adelante», «avanza un poco» | `AVANZAR` | 1 |
-| «retrocede», «echa reversa», «ve hacia atrás» | `RETROCEDER` | 2 |
-| «gira a la izquierda», «voltea a la izquierda» | `GIRAR_IZQUIERDA` | 3 |
-| «gira a la derecha», «dobla a la derecha» | `GIRAR_DERECHA` | 4 |
-| «sube el brazo», «levanta la pala» | `SUBIR_BRAZO` | 5 |
-| «baja el brazo», «baja la pala» | `BAJAR_BRAZO` | 6 |
+| «avanza», «sigue derecho», «lo contrario de retroceder» | `AVANZAR` | 1 |
+| «retrocede», «échate para atrás», «haz lo contrario de avanzar» | `RETROCEDER` | 2 |
+| «gira a la izquierda», «da vuelta a la izquierda» | `GIRAR_IZQUIERDA` | 3 |
+| «gira a la derecha», «dale vuelta para la derecha» | `GIRAR_DERECHA` | 4 |
+| «sube el brazo», «alza la garra», «lo contrario de bajar el brazo» | `SUBIR_BRAZO` | 5 |
+| «baja el brazo», «lo opuesto a subir el brazo» | `BAJAR_BRAZO` | 6 |
 | «mueve la cabina a la izquierda» | `MOVER_IZQUIERDA` | 7 |
 | «mueve la cabina a la derecha» | `MOVER_DERECHA` | 8 |
-| «detente», «alto», «frena» | `DETENER` | 9 |
-| «enciende las luces», «apaga las luces» | `LUCES` | 10 |
-| «toca la bocina», «pita» | `BOCINA` | 11 |
-| «cambia la velocidad», «acelera» | `VELOCIDAD` | 12 |
+| «detente», «alto», «párale», «quieto», «ya no te muevas», «no avances» | `DETENER` | 9 |
+| «enciende las luces», «pon las luces» | `LUCES` | 10 |
+| «toca la bocina», «pítale», «suena el claxon» | `BOCINA` | 11 |
+| «cambia la velocidad», «más rápido» | `VELOCIDAD` | 12 |
 
 `DEMO_CONTROL` (13) no se controla por voz. Duración simulada: 700 ms (500 con «un poco», 1000 con «más»
-o «bastante»), siempre dentro de **500–1000 ms**. Se **rechazan** negaciones («no avances»), órdenes
-múltiples («avanza y gira»), frases ambiguas («muévete»), conversación, silencio y códigos inventados.
+«bastante» o «mucho»), siempre dentro de **500–1000 ms**. Una **negación nunca genera movimiento**: se
+convierte en DETENER («ya no avances») o se rechaza. Se **rechazan** órdenes múltiples («avanza y luego gira»,
+«sube y baja el brazo»), frases ambiguas («muévete»), conversación, silencio y códigos inventados.
 
 ## 4. Seguridad y estados
 
@@ -111,7 +128,8 @@ Estados: **DESARMADO** (inicial, modo local) → **LISTO** (envío a AWS habilit
 
 - La IA **solo propone**. El servidor y el navegador validan por separado: JSON estricto, catálogo real,
   código numérico coincidente y rango de duración. Nunca se aceptan rutas, SQL ni código generados por IA.
-- Cada propuesta vigente requiere **Confirmar** y caduca a los 20 s. Una confirmación = una orden.
+- Cada propuesta vigente requiere confirmación explícita (**Confirmar** o «Carrito, confirma») y caduca a los
+  20 s. Una confirmación = una orden. Las frases sin «Carrito» se ignoran y no cambian la propuesta.
   Solo hay un movimiento activo a la vez.
 - **DETENER** (botón, tecla Esc o botón flotante en el teléfono) no pasa por la IA: se envía directo, cancela
   propuestas e ignora respuestas tardías. Si la IA propone DETENER, se ejecuta sin confirmación.
@@ -119,7 +137,9 @@ Estados: **DESARMADO** (inicial, modo local) → **LISTO** (envío a AWS habilit
   (ERROR) y se intenta DETENER **solo si REST sigue accesible**. No hay reenvíos ni rearme automático:
   hay que pulsar **Rearmar** y volver a habilitar el envío.
 - Ocultar la página o cambiar de modo o de proveedor cancela la grabación y las propuestas.
-- El silencio se detecta en el servidor (energía < −45 dBFS) **sin consultar a la IA**.
+- El silencio se detecta en el servidor (ventana de 50 ms más fuerte < −42 dBFS) **sin consultar a la IA**.
+  Con Groq, Whisper transcribe primero y la palabra de activación, «confirma», «cancela» y DETENER se
+  resuelven **sin llamar al modelo de chat** (ahorra cuota).
 
 **Lista de verificación**
 
@@ -129,7 +149,7 @@ Estados: **DESARMADO** (inicial, modo local) → **LISTO** (envío a AWS habilit
 - [x] El servicio escucha en 127.0.0.1:8001; solo Caddy lo publica bajo `/ia` (no se abre ningún puerto).
 - [x] Autenticación con el mismo JWT de la API (validado con `GET /auth/yo`); el catálogo se lee con ese token.
 - [x] CORS solo para `https://ximena1906.github.io` (y localhost en desarrollo); CORS no se usa como autenticación.
-- [x] Límite de 10 interpretaciones por minuto y 200 por día por usuario; 4 simultáneas en total.
+- [x] Límite de 20 interpretaciones por minuto y 600 por día por usuario; 4 simultáneas en total.
 - [x] Audio: ≤ 2 MB (también en Caddy: cuerpo ≤ 3 MB), ≤ 8 s medidos en el servidor, MIME y firma reales.
 - [x] El audio y la transcripción no se guardan; el registro solo tiene actor, proveedor, código y latencia.
 - [x] Todo texto remoto se muestra con `textContent`.
@@ -228,9 +248,10 @@ El origen `https://ximena1906.github.io` ya está autorizado en el CORS de la AP
 
 | Conjunto | Comando | Resultado |
 |---|---|---|
-| Backend: JSON sintético, audio, endpoint, adaptadores Gemini/Groq con un servidor falso | `cd backend && python -m pytest tests` | 105 aprobadas |
-| Frontend: validación, estados, confirmación, STOP, cliente IA, MIME | `node --test tests/*.test.mjs` | 45 aprobadas |
-| Funcionales A–E en Chrome (micrófono falso, proveedor simulado, API local, cliente WSS externo) | `python tests/funcionales/pruebas_funcionales.py` | 61 aprobadas |
+| Backend: JSON sintético, audio, palabra de activación, frases complejas, endpoint, adaptadores Gemini/Groq con un servidor falso | `cd backend && python -m pytest tests` | 167 aprobadas |
+| Frontend: validación, estados, confirmación (botón y voz), frases ignoradas, STOP, cliente IA, MIME | `node --test tests/*.test.mjs` | 53 aprobadas |
+| Escucha manos libres en Chrome (micrófono falso con frases, detección automática, «Carrito, confirma») | `python tests/funcionales/prueba_escucha_simulada.py` | aprobada |
+| Funcionales A–E en Chrome (API local, cliente WSS externo) | `python tests/funcionales/pruebas_funcionales.py` | 61 aprobadas en la versión con botón Grabar; el guion ya está adaptado a la escucha manos libres |
 
 Las pruebas funcionales automáticas usan un **proveedor simulado** (`IA_PROVEEDOR_SIMULADO=1`, solo en local) y
 una copia local de la API y la base de datos. La prueba con **micrófono real y proveedor gratuito real**
@@ -246,7 +267,7 @@ prueba); teléfono 390 px y escritorio sin desborde; foco visible con teclado.
 
 | Plataforma | Grabación | Notas |
 |---|---|---|
-| Android · Chrome | `audio/webm;codecs=opus` | recomendado |
+| Android · Chrome | `audio/webm;codecs=opus` | recomendado; mantén la pantalla encendida (al ocultar la página se cierra el micrófono) |
 | iOS · Safari (14.3+) | `audio/mp4` (AAC) | acepta el permiso de micrófono al pulsar Grabar |
 | Firefox | `audio/ogg;codecs=opus` | — |
 | Escritorio | webm u ogg | sin micrófono: entrada de texto de prueba |

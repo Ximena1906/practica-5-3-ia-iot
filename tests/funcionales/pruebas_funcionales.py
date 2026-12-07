@@ -1,6 +1,7 @@
 """Pruebas funcionales A–E en Chrome real (Playwright) contra el entorno de pruebas local.
 
-Requisitos: API principal en API_URL, servicio de voz con IA_PROVEEDOR_SIMULADO=1 e IA_TIMEOUT_S=2 en
+Requisitos: API principal en API_URL, servicio de voz con IA_PROVEEDOR_SIMULADO=1, IA_TIMEOUT_S=2 e
+IA_SIMULADO_AUDIO="Carrito, avanza" en
 IA_URL, y el frontend servido en APP_URL con config.js apuntando a ellos. Chrome usa un micrófono
 falso (tono) para la Prueba A. Un cliente WebSocket independiente (no el navegador) verifica los eventos.
 
@@ -27,6 +28,18 @@ CLAVE = os.environ["CLAVE"]
 CHROME = os.environ.get("CHROME", "/usr/bin/google-chrome")
 
 resultados = []
+
+
+def crear_audio_frases(ruta="/tmp/frases_voz.wav"):
+    """Micrófono falso: silencio, una «frase» de 1.2 s (tono modulado) y silencio largo."""
+    import math, wave
+    tasa = 48000
+    with wave.open(ruta, "wb") as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(tasa)
+        for seg, amp in [(1.5, 0), (1.2, 0.35), (12.0, 0)]:
+            w.writeframes(b"".join(int(amp * 32767 * math.sin(2 * math.pi * 220 * i / tasa) * (0.6 + 0.4 * math.sin(2 * math.pi * 4 * i / tasa)))
+                                   .to_bytes(2, "little", signed=True) for i in range(int(seg * tasa))))
+    return ruta
 
 
 def registrar(nombre, ok, detalle=""):
@@ -103,7 +116,7 @@ async def principal():
     await externo.iniciar()
     async with async_playwright() as pw:
         nav = await pw.chromium.launch(executable_path=CHROME, args=[
-            "--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream", "--autoplay-policy=no-user-gesture-required"])
+            "--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream", f"--use-file-for-fake-audio-capture={crear_audio_frases()}"])
         ctx = await nav.new_context(viewport={"width": 1440, "height": 900}, bypass_csp=True)
         p = await ctx.new_page()
         errores_consola = []
@@ -118,52 +131,36 @@ async def principal():
         registrar("[A] Indicadores reales IA/API/RDS/WSS", ind == {"ia": "ok", "api": "ok", "rds": "ok", "wss": "inactivo"}, str(ind))
         opciones = await p.eval_on_selector_all("#sel-proveedor option", "os => os.map(o => [o.value, o.disabled])")
         registrar("[A] Selector de proveedor: Gemini/Groq sin clave deshabilitados", ["gemini", True] in opciones and ["groq", True] in opciones and ["simulado", False] in opciones, str(opciones))
-        registrar("[A] Grabar deshabilitado sin sesión", await p.is_disabled("#btn-grabar"))
+        registrar("[A] Escucha deshabilitada sin sesión", await p.is_disabled("#btn-escucha"))
 
         await iniciar_sesion(p)
         codigos = await p.eval_on_selector_all("#frases-cuerpo tr td:nth-child(3)", "tds => tds.map(t => t.textContent)")
         registrar("[B] Tabla de frases con códigos reales del catálogo", codigos == [str(i) for i in range(1, 13)], ",".join(codigos))
 
-        # ---------------- Prueba A: micrófono real (falso de Chrome), grabación y propuesta en modo local
-        await p.click("#btn-grabar")
-        await esperar_estado(p, "GRABANDO")
-        await p.wait_for_timeout(1500)
+        # ---------------- Prueba A: escucha manos libres con micrófono falso (frases.wav), sin botón Finalizar
+        registrar("[A] No existe botón «Finalizar»", await p.query_selector("#btn-finalizar") is None)
+        await p.click("#btn-escucha")
+        e = await esperar_estado(p, "PROPUESTA", "ERROR", ms=15000)          # la frase se detecta sola por la pausa
         onda = await p.evaluate("(() => { const c = document.getElementById('onda'); const d = c.getContext('2d').getImageData(0,0,c.width,c.height).data; let n=0; for (let i=3;i<d.length;i+=4) if (d[i]) n++; return n; })()")
-        registrar("[A] Onda de audio dibujada mientras graba", onda > 500, f"{onda} píxeles")
-        await p.click("#btn-finalizar")
-        e = await esperar_estado(p, "PROPUESTA", "DESARMADO", "ERROR", ms=10000)
+        registrar("[A] Onda de audio dibujada mientras escucha", onda > 500, f"{onda} píxeles")
         transcripcion = await p.inner_text("#p-transcripcion")
-        registrar("[A] Grabación → servicio IA → propuesta AVANZAR", e == "PROPUESTA" and "AVANZAR" in await p.inner_text("#p-intencion"), f"{e} {transcripcion}")
-        pistas = await p.evaluate("navigator.mediaDevices ? 'ok' : 'x'")
+        registrar("[A] Frase detectada sola → IA → propuesta AVANZAR", e == "PROPUESTA" and "AVANZAR" in await p.inner_text("#p-intencion"), f"{e} {transcripcion}")
         antes = len(envios)
         await p.click("#btn-confirmar")
-        await esperar_estado(p, "CONFIRMADO")
+        await esperar_estado(p, "CONFIRMADO", "GRABANDO", "INTERPRETANDO")
         await p.wait_for_timeout(300)
         registrar("[A] Confirmación en modo local se SIMULA (sin HTTP)", len(envios) == antes and "SIMULADO" in await p.inner_text("#cad-http"))
-        await esperar_estado(p, "DESARMADO", ms=3000)
-
-        # Límite de 8 s: se detiene sola
-        await p.click("#btn-grabar")
-        await esperar_estado(p, "GRABANDO")
-        await esperar_estado(p, "INTERPRETANDO", "PROPUESTA", ms=10000)
-        log = await p.inner_text("#consola")
-        registrar("[A] La grabación se detiene sola a los 8 s", "se detuvo sola a los 8 s" in log)
-        await esperar_estado(p, "PROPUESTA", "DESARMADO", ms=8000)
-        await p.click("#btn-cancelar-propuesta")
-
-        # Cancelar grabación
-        await p.click("#btn-grabar")
-        await esperar_estado(p, "GRABANDO")
-        await p.click("#btn-cancelar-grabacion")
-        e = await esperar_estado(p, "DESARMADO")
-        registrar("[A] Cancelar grabación descarta el audio", e == "DESARMADO" and not await p.is_disabled("#btn-grabar"))
+        await p.click("#btn-escucha")
+        await esperar_estado(p, "DESARMADO", ms=4000)
+        registrar("[A] Pausar escucha cierra el micrófono", (await p.inner_text("#btn-escucha")).strip() == "Activar escucha")
 
         # ---------------- Prueba B: cada código del catálogo con frases equivalentes, HTTP y WSS externo
         await habilitar(p)
-        frases = [("avanza", "AVANZAR"), ("echa reversa", "RETROCEDER"), ("voltea a la izquierda", "GIRAR_IZQUIERDA"),
-                  ("gira a la derecha", "GIRAR_DERECHA"), ("levanta la pala", "SUBIR_BRAZO"), ("baja el brazo", "BAJAR_BRAZO"),
-                  ("mueve la cabina a la izquierda", "MOVER_IZQUIERDA"), ("mueve la cabina a la derecha", "MOVER_DERECHA"),
-                  ("enciende las luces", "LUCES"), ("toca la bocina", "BOCINA"), ("cambia la velocidad", "VELOCIDAD"), ("detente", "DETENER")]
+        frases = [("Carrito, avanza", "AVANZAR"), ("Carrito, haz lo contrario de avanzar", "RETROCEDER"), ("Carrito, voltea a la izquierda", "GIRAR_IZQUIERDA"),
+                  ("Carrito, gira a la derecha", "GIRAR_DERECHA"), ("Carrito, levanta la pala", "SUBIR_BRAZO"), ("Carrito, baja el brazo", "BAJAR_BRAZO"),
+                  ("Carrito, mueve la cabina a la izquierda", "MOVER_IZQUIERDA"), ("Carrito, mueve la cabina a la derecha", "MOVER_DERECHA"),
+                  ("Carrito, enciende las luces", "LUCES"), ("Carrito, toca la bocina", "BOCINA"), ("Carrito, cambia la velocidad", "VELOCIDAD"),
+                  ("Carrito, ya no te muevas", "DETENER"), ("¡detente!", "DETENER")]
         for frase, comando in frases:
             n_ext = len(externo.movimientos())
             n_http = len(envios)
@@ -191,17 +188,27 @@ async def principal():
         registrar("[B] DETENER por voz se ejecutó sin confirmación", envios[-1].get("codigo") == 9)
 
         # Un movimiento activo: no se confirma otro hasta que termine
-        await interpretar(p, "avanza bastante")
+        await interpretar(p, "Carrito, avanza bastante")
         await p.click("#btn-confirmar")
         await esperar_estado(p, "CONFIRMADO")
         dur = envios[-1].get("duracion_ms")
-        await p.click("#btn-grabar")
         registrar("[B] Duración simulada acotada 500–1000 ms", dur == 1000, f"{dur} ms")
-        await p.click("#btn-cancelar-grabacion")
         await esperar_estado(p, "LISTO", ms=3000)
 
+        # Confirmar y cancelar POR VOZ
+        await interpretar(p, "Carrito, sube el brazo")
+        n = len(envios)
+        await interpretar(p, "Carrito, confirma")
+        await p.wait_for_timeout(400)
+        registrar("[B] «Carrito, confirma» envía la propuesta (una orden)", len(envios) == n + 1 and envios[-1].get("codigo") == 5)
+        await esperar_estado(p, "LISTO", ms=3000)
+        await interpretar(p, "Carrito, baja el brazo")
+        n = len(envios)
+        e = await interpretar(p, "Carrito, cancela")
+        registrar("[B] «Carrito, cancela» descarta la propuesta sin enviar", e == "LISTO" and len(envios) == n)
+
         # ---------------- Prueba C: rechazos sin movimiento
-        for frase in ["no avances", "avanza y gira a la derecha", "hola, ¿cómo estás?", "muévete", "teletransportate", "  ."]:
+        for frase in ["avanza", "Carrito, avanza y gira a la derecha", "Carrito, hola, ¿cómo estás?", "Carrito, muévete", "Carrito, teletransportate", "Carrito"]:
             n = len(envios)
             e = await interpretar(p, frase)
             motivo = await p.inner_text("#p-motivo")
@@ -209,21 +216,21 @@ async def principal():
         # Silencio con el micrófono: se prueba en el backend (pytest) y con el teléfono.
 
         # ---------------- Prueba D: fallos → desarme, STOP directo si REST responde, sin reenvío
-        for frase, codigo in [("__429__", "CUOTA_AGOTADA"), ("__json__", "JSON_INVALIDO"), ("__timeout__", "TIMEOUT_IA")]:
+        for frase, codigo in [("Carrito, __429__", "CUOTA_AGOTADA"), ("Carrito, __json__", "JSON_INVALIDO"), ("Carrito, __timeout__", "TIMEOUT_IA")]:
             await habilitar(p)
             n = len(envios)
             e = await interpretar(p, frase)
             stop = len(envios) == n + 1 and envios[-1].get("codigo") == 9
             registrar(f"[D] {codigo}: ERROR, desarme y STOP directo", e == "ERROR" and not await p.is_checked("#sw-envio") and stop,
                       (await p.inner_text("#cad-propuesta"))[:60])
-            registrar(f"[D] {codigo}: sin rearme no se puede habilitar ni grabar", await p.is_disabled("#sw-envio") and await p.is_disabled("#btn-grabar"))
+            registrar(f"[D] {codigo}: sin rearme no se puede habilitar ni grabar", await p.is_disabled("#sw-envio") and await p.is_disabled("#btn-escucha"))
             await p.click("#btn-rearmar")
             await esperar_estado(p, "DESARMADO")
         registrar("[D] Recuperación manual (Rearmar → DESARMADO, modo local)", await estado(p) == "DESARMADO" and not await p.is_checked("#sw-envio"))
 
         # Pérdida de WSS
         await habilitar(p)
-        await interpretar(p, "avanza")
+        await interpretar(p, "Carrito, avanza")
         await p.click("#btn-caida-wss")
         e = await esperar_estado(p, "ERROR", ms=4000)
         registrar("[D] Caída WSS: propuesta invalidada y desarme", e == "ERROR" and await p.is_disabled("#btn-confirmar"))
@@ -234,7 +241,7 @@ async def principal():
 
         # Fallo REST (HTTP 500 en /movimientos)
         await habilitar(p)
-        await interpretar(p, "gira a la izquierda")
+        await interpretar(p, "Carrito, gira a la izquierda")
 
         async def falla(ruta):
             await ruta.fulfill(status=500, content_type="application/json", body='{"detail":"falla simulada"}')
@@ -249,7 +256,7 @@ async def principal():
 
         # DETENER directo (Esc) con propuesta pendiente
         await habilitar(p)
-        await interpretar(p, "sube el brazo")
+        await interpretar(p, "Carrito, sube el brazo")
         n = len(envios)
         await p.keyboard.press("Escape")
         await p.wait_for_timeout(400)
@@ -257,7 +264,7 @@ async def principal():
                   and await estado(p) == "LISTO" and await p.inner_text("#p-intencion") == "—")
 
         # Página oculta
-        await interpretar(p, "baja el brazo")
+        await interpretar(p, "Carrito, baja el brazo")
         await p.evaluate("Object.defineProperty(document, 'visibilityState', {configurable: true, get: () => 'hidden'}); document.dispatchEvent(new Event('visibilitychange'))")
         await p.wait_for_timeout(300)
         registrar("[D] Página oculta: cancela la propuesta, desarma y envía STOP", await estado(p) == "DESARMADO" and not await p.is_checked("#sw-envio")
@@ -291,12 +298,12 @@ async def principal():
         p2 = await ctx2.new_page()
         await p2.goto(APP)
         await iniciar_sesion(p2)
-        await p2.click("#btn-grabar")
+        await p2.click("#btn-escucha")
         await p2.wait_for_selector("#mic-aviso:not([hidden])", timeout=6000)
         aviso = await p2.inner_text("#mic-aviso")
         registrar("[E] Permiso de micrófono denegado: aviso y entrada de texto de prueba", await p2.eval_on_selector("#caja-texto", "e => e.open")
                   and await estado(p2) == "DESARMADO", aviso[:60])
-        e = await interpretar(p2, "gira a la derecha")
+        e = await interpretar(p2, "Carrito, gira a la derecha")
         registrar("[E] Entrada de texto de prueba funciona sin micrófono", e == "PROPUESTA")
         await ctx2.close()
 

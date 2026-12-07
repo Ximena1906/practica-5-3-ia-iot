@@ -48,7 +48,7 @@
       <section class="tarjeta" aria-labelledby="t-microfono">
         <div class="tarjeta-cab">
           <h2 id="t-microfono"><i class="bi bi-mic" aria-hidden="true"></i> Micrófono</h2>
-          <span id="estado-grabacion" class="dato-suave" aria-live="polite">Listo para grabar</span>
+          <span id="estado-grabacion" class="dato-suave" aria-live="polite">Escucha en pausa</span>
         </div>
         <div class="onda-marco">
           <canvas id="onda" class="onda" width="640" height="120" role="img" aria-label="Onda de audio del micrófono"></canvas>
@@ -56,10 +56,12 @@
           <span id="tiempo-texto" class="tiempo-texto">0.0 / 8.0 s</span>
         </div>
         <div class="fila-botones">
-          <button id="btn-grabar" class="btn btn-rosa btn-grande" type="button"><i class="bi bi-record-circle" aria-hidden="true"></i> Grabar</button>
-          <button id="btn-finalizar" class="btn btn-contorno btn-grande" type="button" disabled><i class="bi bi-stop-circle" aria-hidden="true"></i> Finalizar</button>
-          <button id="btn-cancelar-grabacion" class="btn btn-contorno btn-grande" type="button" disabled><i class="bi bi-x-circle" aria-hidden="true"></i> Cancelar</button>
+          <button id="btn-escucha" class="btn btn-rosa btn-grande" type="button" aria-pressed="false"><i class="bi bi-mic" aria-hidden="true"></i> <span>Activar escucha</span></button>
+          <button id="btn-cancelar-grabacion" class="btn btn-contorno btn-grande" type="button" disabled><i class="bi bi-x-circle" aria-hidden="true"></i> Cancelar frase</button>
         </div>
+        <p class="guia-voz">Manos libres: di <strong>«Carrito»</strong> y la orden, p. ej. <em>«Carrito, gira a la derecha»</em>.
+          La frase se envía sola al dejar de hablar. Confirma con <em>«Carrito, confirma»</em> o cancela con <em>«Carrito, cancela»</em>.
+          Para parar basta <em>«¡Detente!»</em> o <em>«¡Alto!»</em>.</p>
         <div class="fila-proveedor">
           <label for="sel-proveedor" class="form-label mb-0">Proveedor de IA</label>
           <select id="sel-proveedor" class="form-select form-select-sm"></select>
@@ -71,7 +73,7 @@
           <p class="dato-suave mb-2">Solo para probar cuando no hay micrófono o se negó el permiso. La instrucción escrita pasa por la misma IA y las mismas validaciones.</p>
           <form id="form-texto" class="fila-texto" novalidate>
             <label for="texto-prueba" class="visually-hidden">Instrucción escrita de prueba</label>
-            <input id="texto-prueba" class="form-control" maxlength="200" autocomplete="off" placeholder="p. ej. «gira a la derecha»">
+            <input id="texto-prueba" class="form-control" maxlength="200" autocomplete="off" placeholder="p. ej. «Carrito, gira a la derecha»">
             <button id="btn-texto" class="btn btn-contorno" type="submit"><i class="bi bi-send" aria-hidden="true"></i> Interpretar</button>
           </form>
         </details>
@@ -94,6 +96,7 @@
           <summary>JSON recibido</summary>
           <pre id="p-json" class="json">—</pre>
         </details>
+        <p class="dato-suave mt-2 mb-0">También por voz: <em>«Carrito, confirma»</em> / <em>«Carrito, cancela»</em>.</p>
         <div class="fila-botones mt-2">
           <button id="btn-confirmar" class="btn btn-confirmar btn-grande" type="button" disabled><i class="bi bi-check2-circle" aria-hidden="true"></i> Confirmar</button>
           <button id="btn-cancelar-propuesta" class="btn btn-contorno btn-grande" type="button" disabled><i class="bi bi-x-lg" aria-hidden="true"></i> Cancelar</button>
@@ -148,7 +151,7 @@
             <tbody id="frases-cuerpo"></tbody>
           </table>
         </div>
-        <p class="dato-suave mb-0">Se rechazan negaciones («no avances»), órdenes múltiples («avanza y gira»), frases ambiguas, conversación y silencio.</p>
+        <p class="dato-suave mb-0">Entiende frases indirectas («haz lo contrario de avanzar» → RETROCEDER). Una negación nunca mueve el vehículo («ya no avances» → DETENER). Se rechazan órdenes múltiples («avanza y gira»), frases ambiguas y conversación; sin «Carrito» la frase se ignora.</p>
       </section>
     </div>
 

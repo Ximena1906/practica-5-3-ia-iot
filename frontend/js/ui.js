@@ -48,7 +48,7 @@ export function estadoControl(estado, modo, motivo) {
 
 // ------------------------------------------------------------------ onda y tiempo
 let contextoOnda = null;
-export function onda(datos, nivel = 0) {
+export function onda(datos, nivel = 0, umbral = 0) {
   const lienzo = $('onda');
   if (!contextoOnda) contextoOnda = lienzo.getContext('2d');
   const ctx = contextoOnda;
@@ -69,8 +69,13 @@ export function onda(datos, nivel = 0) {
     if (i === 0) ctx.moveTo(0, y); else ctx.lineTo(i * paso, y);
   }
   ctx.stroke();
-  ctx.fillStyle = nivel > 0.02 ? 'rgba(52,211,153,.9)' : 'rgba(139,130,148,.8)';
-  ctx.fillRect(8, al - 10, Math.min(an - 16, nivel * an * 3), 4);
+  const escala = an * 3;
+  ctx.fillStyle = umbral && nivel > umbral ? 'rgba(52,211,153,.9)' : 'rgba(139,130,148,.8)';
+  ctx.fillRect(8, al - 10, Math.min(an - 16, nivel * escala), 4);
+  if (umbral) {                                   // línea del umbral de voz (adaptativo al ruido)
+    ctx.fillStyle = '#facc15';
+    ctx.fillRect(8 + Math.min(an - 18, umbral * escala), al - 14, 2, 12);
+  }
 }
 
 export function tiempo(ms) {

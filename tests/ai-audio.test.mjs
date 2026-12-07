@@ -15,7 +15,7 @@ const audio = { blob: new Blob([new Uint8Array([1, 2, 3])], { type: 'audio/webm'
 
 test('envía FormData con audio, proveedor y Bearer sin fijar Content-Type', async () => {
   const { c, llamadas } = cliente(() => resp(200, OK));
-  const r = await c.interpretar({ proveedor: 'groq', idVehiculo: 1, audio });
+  const r = await c.interpretar({ proveedor: 'groq', idVehiculo: 1, audio, palabraClave: 'carrito' });
   assert.equal(r.codigo, 'AVANZAR');
   const { url, op } = llamadas[0];
   assert.equal(url, 'https://x/ia/voice/interpret');
@@ -26,6 +26,7 @@ test('envía FormData con audio, proveedor y Bearer sin fijar Content-Type', asy
   assert.equal(op.body.get('proveedor'), 'groq');
   assert.equal(op.body.get('duracion_ms'), '1200');
   assert.equal(op.body.get('audio').name, 'voz.webm');
+  assert.equal(op.body.get('palabra_clave'), 'carrito');
 });
 
 for (const [status, cuerpo, codigo] of [
@@ -86,4 +87,9 @@ test('disponibilidad exige HTTPS, getUserMedia y MediaRecorder', () => {
   assert.equal(disponibilidad({ isSecureContext: false, navigator: { mediaDevices: { getUserMedia() {} } }, MediaRecorder: function M() {} }).listo, false);
   assert.equal(disponibilidad({ isSecureContext: true, navigator: {}, MediaRecorder: function M() {} }).listo, false);
   assert.equal(disponibilidad({ isSecureContext: true, navigator: { mediaDevices: { getUserMedia() {} } }, MediaRecorder: function M() {} }).listo, true);
+});
+
+test('validarForma acepta intenciones conocidas y rechaza otras', () => {
+  assert.equal(validarForma({ ...OK, intencion: 'CONFIRMAR' }).intencion, 'CONFIRMAR');
+  assert.throws(() => validarForma({ ...OK, intencion: 'BORRAR_TODO' }), (e) => e.codigo === 'JSON_INVALIDO');
 });

@@ -222,3 +222,75 @@ test('no se puede habilitar sin catálogo', () => {
   c.configurarCatalogo([]);
   assert.equal(c.habilitar(), false);
 });
+
+// ---------------------------------------------------------------- manos libres: palabra de activación y voz
+test('frase ignorada (sin «Carrito») vuelve a la propuesta sin perderla', () => {
+  const { c } = montaje();
+  c.habilitar();
+  c.recibirPropuesta(prop(), c.iniciarInterpretacion());
+  c.iniciarGrabacion();
+  assert.equal(c.estado, ESTADOS.GRABANDO);
+  c.recibirPropuesta({ ...prop({ valido: false, codigo: null, codigo_numero: null }), intencion: 'IGNORADO' }, c.iniciarInterpretacion());
+  assert.equal(c.estado, ESTADOS.PROPUESTA);
+  assert.equal(c.propuesta.comando.nombre, 'AVANZAR');
+});
+
+test('«Carrito, confirma» confirma la propuesta vigente: una orden', async () => {
+  const { c, enviados } = montaje();
+  c.habilitar();
+  c.recibirPropuesta(prop(), c.iniciarInterpretacion());
+  c.iniciarGrabacion();
+  c.recibirPropuesta({ ...prop({ valido: false, codigo: null, codigo_numero: null }), intencion: 'CONFIRMAR' }, c.iniciarInterpretacion());
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(enviados, [{ codigo: 1, duracion_ms: 700 }]);
+  assert.equal(c.estado, ESTADOS.CONFIRMADO);
+});
+
+test('«confirma» sin propuesta no envía nada', () => {
+  const { c, enviados } = montaje();
+  c.habilitar();
+  c.recibirPropuesta({ ...prop({ valido: false, codigo: null }), intencion: 'CONFIRMAR' }, c.iniciarInterpretacion());
+  assert.equal(enviados.length, 0);
+  assert.equal(c.estado, ESTADOS.LISTO);
+});
+
+test('«Carrito, cancela» descarta la propuesta', () => {
+  const { c, enviados } = montaje();
+  c.habilitar();
+  c.recibirPropuesta(prop(), c.iniciarInterpretacion());
+  c.recibirPropuesta({ ...prop({ valido: false, codigo: null }), intencion: 'CANCELAR' }, c.iniciarInterpretacion());
+  assert.equal(c.propuesta, null);
+  assert.equal(c.estado, ESTADOS.LISTO);
+  assert.equal(enviados.length, 0);
+});
+
+test('el botón Confirmar funciona aunque la escucha haya captado otra frase; esa frase se ignora', async () => {
+  const { c, enviados, eventos } = montaje();
+  c.habilitar();
+  c.recibirPropuesta(prop(), c.iniciarInterpretacion());
+  c.iniciarGrabacion();
+  const t = c.iniciarInterpretacion();
+  await c.confirmar();
+  c.recibirPropuesta(prop({ codigo: 'RETROCEDER', codigo_numero: 2 }), t);
+  assert.deepEqual(enviados.map((o) => o.codigo), [1]);
+  assert.ok(eventos.some((e) => e.tipo === 'aviso' && /tardía/.test(e.mensaje)));
+});
+
+test('la propuesta caduca aunque se esté escuchando', () => {
+  const { c, avanzar } = montaje();
+  c.habilitar();
+  c.recibirPropuesta(prop(), c.iniciarInterpretacion());
+  c.iniciarGrabacion();
+  avanzar(21000);
+  c.revisar();
+  c.recibirPropuesta({ ...prop({ valido: false, codigo: null }), intencion: 'IGNORADO' }, c.iniciarInterpretacion());
+  assert.equal(c.propuesta, null);
+  assert.equal(c.estado, ESTADOS.LISTO);
+});
+
+test('nueva instrucción reemplaza la propuesta anterior', () => {
+  const { c } = montaje();
+  c.recibirPropuesta(prop(), c.iniciarInterpretacion());
+  c.recibirPropuesta(prop({ codigo: 'GIRAR_DERECHA', codigo_numero: 4 }), c.iniciarInterpretacion());
+  assert.equal(c.propuesta.comando.nombre, 'GIRAR_DERECHA');
+});

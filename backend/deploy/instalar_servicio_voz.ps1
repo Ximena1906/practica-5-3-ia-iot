@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Instala el servicio auxiliar de voz con IA (práctica 5.3) en Server2 (Windows Server, EC2).
 
@@ -90,6 +90,8 @@ if (-not (Test-Path $rutaEnv)) {
 }
 Fijar-Variable $rutaEnv "IA_PROVEEDOR_SIMULADO" "0"           # el simulado nunca se activa en EC2
 Fijar-Variable $rutaEnv "ROOT_PATH" "/ia"
+Fijar-Variable $rutaEnv "LIMITE_POR_MINUTO" "20"                # escucha manos libres: más frases por minuto
+Fijar-Variable $rutaEnv "LIMITE_POR_DIA" "600"
 if (-not $SinEditarEnv) {
     Write-Host "    Se abrirá el Bloc de notas. Pega tu clave en GEMINI_API_KEY= o GROQ_API_KEY=," -ForegroundColor Cyan
     Write-Host "    revisa el modelo, GUARDA (Ctrl+S) y CIERRA el Bloc de notas para continuar." -ForegroundColor Cyan
@@ -163,8 +165,13 @@ if ($nuevo -eq $actual) {
     $respaldo = "$rutaCaddyfile.respaldo-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
     Copy-Item $rutaCaddyfile $respaldo
     [IO.File]::WriteAllText($rutaCaddyfile, $nuevo, (New-Object System.Text.UTF8Encoding($false)))
-    & $caddy validate --config $rutaCaddyfile --adapter caddyfile 2>&1 | Out-Null
-    if ($LASTEXITCODE -ne 0) {
+    # Caddy escribe sus mensajes en stderr; en Windows PowerShell 5.1 eso no debe detener el script.
+    $prefAnterior = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    & $caddy validate --config $rutaCaddyfile --adapter caddyfile *> $null
+    $codigoValidacion = $LASTEXITCODE
+    $ErrorActionPreference = $prefAnterior
+    if ($codigoValidacion -ne 0) {
         Copy-Item $respaldo $rutaCaddyfile -Force
         throw "Caddyfile inválido: se restauró el respaldo $respaldo"
     }

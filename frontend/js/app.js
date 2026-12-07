@@ -2,11 +2,11 @@
  * Orquestación del control por voz: une captura de audio, servicio de IA, validación/arbitraje,
  * REST, WSS e interfaz. Cada módulo es reemplazable (el controlador recibe un adaptador de envío).
  */
-import { CONFIG, PROVEEDORES } from './config.js';
+import { CONFIG, PROVEEDORES, ESCUCHA } from './config.js';
 import { crearClienteApi } from './api-client.js';
 import { crearClienteWs } from './ws-client.js';
 import { crearClienteIA } from './ai-client.js';
-import { crearGestorAudio, disponibilidad as audioDisponible } from './audio-manager.js';
+import { crearEscucha, disponibilidad as audioDisponible } from './audio-manager.js';
 import { crearControlador, ESTADOS, MODOS } from './command-controller.js';
 import * as ui from './ui.js';
 
@@ -22,7 +22,9 @@ const S = {
   ultimoHttp: null,          // { id_evento, codigo, tAccion }
   eventosRecientes: [],      // eventos «movimiento» recientes: el WSS puede llegar ANTES que la respuesta HTTP
   tAccion: 0,
-  grabando: false,
+  escuchando: false,        // micrófono abierto (manos libres)
+  cola: null,               // frase que llegó mientras se interpretaba otra (se conserva la última)
+  tFrase: 0,
 };
 
 // ------------------------------------------------------------------ módulos
@@ -40,22 +42,31 @@ const controlador = crearControlador({
   },
   alEvento: eventoControl,
 });
-const audio = crearGestorAudio({
-  alNivel: (o, nivel) => ui.onda(o, nivel),
-  alTerminar: (r) => {
-    S.grabando = false;
-    marcarGrabacion(false);
-    ui.log(`Grabación lista: ${(r.duracionMs / 1000).toFixed(1)} s · ${(r.bytes / 1024).toFixed(1)} KB · ${r.mime}${r.motivo === 'limite_tiempo' ? ' · se detuvo sola a los 8 s' : ''}${r.motivo === 'limite_tamano' ? ' · se detuvo por tamaño' : ''}`);
+const escucha = crearEscucha({
+  alNivel: (onda, nivel, umbral) => ui.onda(onda, nivel, umbral),
+  alEstado: (fase, info) => {
+    if (fase === 'hablando') {
+      S.tFrase = performance.now();
+      if (controlador.iniciarGrabacion()) ui.estadoGrabacion('Te escucho…');
+      else ui.estadoGrabacion('Te escucho… (se interpretará al terminar la anterior)');
+    } else if (fase === 'esperando') {
+      S.tFrase = 0;
+      ui.tiempo(0);
+      if (info.motivo === 'inicio') ui.estadoGrabacion(`Escuchando: di «${capital(ESCUCHA.PALABRA_CLAVE)}» y la orden`);
+      else if (controlador.estado === ESTADOS.GRABANDO && info.entregar === false) {
+        controlador.cancelarGrabacion('sonido corto ignorado');
+        ui.estadoGrabacion(`Escuchando: di «${capital(ESCUCHA.PALABRA_CLAVE)}» y la orden`);
+      }
+    }
+    actualizarControles();
+  },
+  alFrase: (r) => {
+    ui.log(`Frase detectada: ${(r.duracionMs / 1000).toFixed(1)} s (voz ${(r.vozMs / 1000).toFixed(1)} s) · ${(r.bytes / 1024).toFixed(1)} KB · ${r.mime}${r.motivo === 'limite_tiempo' ? ' · cortada a los 8 s' : ''}`);
+    if (controlador.estado === ESTADOS.INTERPRETANDO) { S.cola = r; return; }
     interpretar({ audio: r });
   },
-  alError: (e) => {
-    S.grabando = false;
-    marcarGrabacion(false);
-    controlador.cancelarGrabacion(e.message);
-    ui.log(e.message, 'error');
-    ui.estadoGrabacion(e.message);
-  },
 });
+const capital = (t) => t.charAt(0).toUpperCase() + t.slice(1);
 
 const proveedorElegido = () => $('sel-proveedor').value;
 const restAccesible = () => S.apiOk && navigator.onLine && Boolean(S.sesion);
@@ -69,7 +80,7 @@ function eventoControl(ev) {
       if (ev.anterior !== ev.estado) ui.log(`Estado: ${ev.anterior} → ${ev.estado}${ev.motivo ? ` (${ev.motivo})` : ''}`, ev.estado === ESTADOS.ERROR ? 'error' : '');
       $('sw-envio').checked = controlador.modo === MODOS.AWS;
       $('btn-rearmar').hidden = ev.estado !== ESTADOS.ERROR;
-      if (ev.estado === ESTADOS.ERROR) $('btn-rearmar').focus();
+      if (ev.estado === ESTADOS.ERROR) { pausarEscucha('error: se desarmó'); $('btn-rearmar').focus(); }
       break;
     case 'propuesta': {
       const c = ev.propuesta.comando;
@@ -119,58 +130,63 @@ function eventoControl(ev) {
       }
       break;
     case 'error': ui.log(ev.mensaje, 'error'); break;
+    case 'ignorado': break;
     case 'aviso': ui.log(ev.mensaje, 'aviso'); break;
     default: break;
   }
   actualizarControles();
 }
 
-// ------------------------------------------------------------------ grabación
-function marcarGrabacion(activa) {
-  $('btn-grabar').dataset.grabando = String(activa);
-  $('btn-grabar').querySelector('i').className = activa ? 'bi bi-record-circle-fill' : 'bi bi-record-circle';
-  if (!activa) { ui.onda(null); }
-}
-
-async function grabar() {
+// ------------------------------------------------------------------ escucha manos libres
+async function alternarEscucha() {
+  if (S.escuchando) { pausarEscucha('escucha pausada por el usuario'); return; }
   if (!S.sesion) { ui.log('Inicia sesión: la IA y la API exigen el token de tu cuenta.', 'aviso'); $('btn-sesion').focus(); return; }
   if (!iaLista()) { ui.log('No hay proveedor de IA configurado en el servidor.', 'error'); return; }
-  if (!controlador.iniciarGrabacion()) return;
+  if (controlador.estado === ESTADOS.ERROR) { ui.log('Primero pulsa «Rearmar».', 'aviso'); return; }
   ui.avisoMicrofono('');
-  ui.propuesta(null);
-  ['transcripcion', 'propuesta'].forEach((c) => ui.cadena(c, '—'));
   try {
-    const r = await audio.iniciar();
-    S.grabando = true;
-    marcarGrabacion(true);
-    ui.estadoGrabacion(`Grabando… (${r.mime || 'formato del navegador'})`);
-    ui.log(`Grabación iniciada (${r.mime || 'formato del navegador'}). Di UNA instrucción.`);
-    $('btn-finalizar').focus();
+    const r = await escucha.iniciar();
+    S.escuchando = true;
+    ui.log(`Escucha manos libres activa (${r.mime || 'formato del navegador'}). Di «${capital(ESCUCHA.PALABRA_CLAVE)}, …»; para confirmar: «${capital(ESCUCHA.PALABRA_CLAVE)}, confirma».`, 'ok');
   } catch (e) {
-    controlador.cancelarGrabacion(e.message);
     ui.estadoGrabacion('Micrófono no disponible');
     ui.avisoMicrofono(`${e.message} Puedes usar la entrada de texto de prueba.`);
     ui.log(e.message, 'error');
     if (['denegado', 'sin_microfono', 'sin_soporte', 'inseguro'].includes(e.codigo)) $('caja-texto').open = true;
   }
+  marcarEscucha();
   actualizarControles();
 }
 
-function finalizar() {
-  if (audio.finalizar()) ui.estadoGrabacion('Procesando grabación…');
+function pausarEscucha(motivo) {
+  if (!S.escuchando) return;
+  escucha.detener();
+  S.escuchando = false;
+  S.cola = null;
+  controlador.cancelarGrabacion(motivo);
+  ui.onda(null);
+  ui.tiempo(0);
+  ui.estadoGrabacion('Escucha en pausa');
+  ui.log(`Micrófono cerrado (${motivo}).`, 'aviso');
+  marcarEscucha();
+  actualizarControles();
 }
 
-function cancelarGrabacionOInterpretacion() {
-  if (controlador.estado === ESTADOS.GRABANDO) {
-    audio.cancelar();
-    S.grabando = false;
-    marcarGrabacion(false);
-    controlador.cancelarGrabacion('grabación cancelada por el usuario');
-    ui.estadoGrabacion('Grabación descartada');
-    ui.tiempo(0);
-  } else if (controlador.estado === ESTADOS.INTERPRETANDO) {
+function marcarEscucha() {
+  const b = $('btn-escucha');
+  b.dataset.grabando = String(S.escuchando);
+  b.querySelector('i').className = S.escuchando ? 'bi bi-mic-fill' : 'bi bi-mic';
+  b.querySelector('span').textContent = S.escuchando ? 'Pausar escucha' : 'Activar escucha';
+  b.setAttribute('aria-pressed', String(S.escuchando));
+}
+
+function cancelarInterpretacionActual() {
+  S.cola = null;
+  if (controlador.estado === ESTADOS.INTERPRETANDO) {
     ia.cancelar();
     controlador.cancelarInterpretacion('interpretación cancelada por el usuario');
+  } else if (controlador.estado === ESTADOS.GRABANDO) {
+    controlador.cancelarGrabacion('frase descartada por el usuario');
   }
   actualizarControles();
 }
@@ -178,20 +194,27 @@ function cancelarGrabacionOInterpretacion() {
 // ------------------------------------------------------------------ interpretación
 async function interpretar({ audio: grabacion = null, texto = '' }) {
   const ticket = controlador.iniciarInterpretacion();
-  if (ticket === null) return;
+  if (ticket === null) { ui.log('Frase descartada: hay una acción en curso.', 'aviso'); return; }
   const proveedor = proveedorElegido();
   ui.estadoGrabacion(`Interpretando con ${proveedor}…`);
   ui.cadena('transcripcion', grabacion ? 'Enviando audio al servicio de IA…' : `Texto de prueba: «${texto}»`);
   ui.log(`→ IA (${proveedor}): ${grabacion ? `audio ${(grabacion.bytes / 1024).toFixed(1)} KB` : `texto de PRUEBA «${texto}»`}`, 'ia');
   actualizarControles();
   try {
-    const r = await ia.interpretar({ proveedor, idVehiculo: S.sesion.idVehiculo, audio: grabacion, texto });
+    const r = await ia.interpretar({ proveedor, idVehiculo: S.sesion.idVehiculo, audio: grabacion, texto, palabraClave: ESCUCHA.PALABRA_CLAVE });
     ui.latencia('ia', r.latencia_total_ms);
+    if (r.intencion === 'IGNORADO') {
+      ui.log(`Ignorado: ${r.transcripcion ? `«${r.transcripcion}»` : '(sin voz)'} · ${r.motivo || ''}`, '');
+      ui.estadoGrabacion(`Escuchando: di «${capital(ESCUCHA.PALABRA_CLAVE)}» y la orden`);
+      controlador.recibirPropuesta(r, ticket);
+      return;
+    }
     ui.cadena('transcripcion', r.transcripcion ? `«${r.transcripcion}» (${r.entrada}, ${r.proveedor})` : '(sin voz reconocida)', r.transcripcion ? 'ok' : 'mal');
-    ui.log(`← IA ${r.proveedor} · ${r.modelo} · ${r.latencia_total_ms} ms (servidor ${r.latencia_ms} ms) · «${r.transcripcion}» → ${r.valido ? r.codigo : 'rechazo'}`, 'ia');
-    ui.estadoGrabacion('Interpretación recibida');
+    const resultado = r.intencion === 'CONFIRMAR' ? 'confirmar' : r.intencion === 'CANCELAR' ? 'cancelar' : r.valido ? r.codigo : 'rechazo';
+    ui.log(`← IA ${r.proveedor} · ${r.modelo} · ${r.latencia_total_ms} ms (servidor ${r.latencia_ms} ms) · «${r.transcripcion}» → ${resultado}`, 'ia');
+    ui.estadoGrabacion(S.escuchando ? `Escuchando: di «${capital(ESCUCHA.PALABRA_CLAVE)}» y la orden` : 'Interpretación recibida');
     const v = controlador.recibirPropuesta(r, ticket);
-    if (v?.ok) ui.propuesta(r, { valido: true });
+    if (v?.ok && !v.intencion) ui.propuesta(r, { valido: true });
   } catch (e) {
     if (e.codigo === 'CANCELADO') return;
     ui.estadoGrabacion('Error de IA');
@@ -201,8 +224,12 @@ async function interpretar({ audio: grabacion = null, texto = '' }) {
     controlador.falloIA(e, ticket, { restAccesible: restAccesible() });
     if (e.codigo === 'SESION_INVALIDA' || e.codigo === 'SIN_SESION') cerrarSesion('La sesión no es válida para el servicio de IA. Vuelve a iniciar sesión.', { remoto: false });
   } finally {
-    ui.tiempo(0);
     actualizarControles();
+    if (S.cola && S.escuchando && controlador.puedeGrabar()) {
+      const siguiente = S.cola;
+      S.cola = null;
+      interpretar({ audio: siguiente });
+    }
   }
 }
 
@@ -320,7 +347,7 @@ async function cargarCatalogo() {
 }
 
 async function cerrarSesion(motivo, { remoto = true } = {}) {
-  if (S.grabando) { audio.cancelar(); S.grabando = false; marcarGrabacion(false); }
+  pausarEscucha('cierre de sesión');
   ia.cancelar();
   if (controlador.modo === MODOS.AWS) controlador.detener('cierre de sesión', { enviar: restAccesible() });
   controlador.deshabilitar('cierre de sesión');
@@ -401,11 +428,11 @@ function actualizarControles() {
   const e = controlador.estado;
   const audioOk = audioDisponible().listo;
   const conSesion = Boolean(S.sesion);
-  $('btn-grabar').disabled = !(conSesion && iaLista() && audioOk && controlador.puedeGrabar() && !S.grabando);
-  $('btn-finalizar').disabled = !S.grabando;
+  $('btn-escucha').disabled = !S.escuchando && !(conSesion && iaLista() && audioOk && e !== ESTADOS.ERROR);
   $('btn-cancelar-grabacion').disabled = !(e === ESTADOS.GRABANDO || e === ESTADOS.INTERPRETANDO);
-  $('btn-texto').disabled = !(conSesion && iaLista() && controlador.puedeGrabar() && !S.grabando);
-  $('btn-confirmar').disabled = !(e === ESTADOS.PROPUESTA && !controlador.enVuelo && !controlador.movimientoActivo);
+  $('btn-texto').disabled = !(conSesion && iaLista() && controlador.puedeGrabar());
+  $('btn-confirmar').disabled = !(controlador.propuesta && [ESTADOS.PROPUESTA, ESTADOS.GRABANDO, ESTADOS.INTERPRETANDO].includes(e)
+    && !controlador.enVuelo && !controlador.movimientoActivo);
   $('btn-cancelar-propuesta').disabled = e !== ESTADOS.PROPUESTA;
   $('sel-proveedor').disabled = e === ESTADOS.GRABANDO || e === ESTADOS.INTERPRETANDO;
   const faltan = requisitosEnvio();
@@ -423,14 +450,13 @@ function tic() {
   controlador.revisar();
   const p = controlador.propuesta;
   ui.caducidad(p ? Math.max(0, Math.ceil((p.expira - performance.now()) / 1000)) : 0);
-  if (S.grabando) ui.tiempo(audio.transcurridoMs);
+  if (S.tFrase) ui.tiempo(performance.now() - S.tFrase);
 }
 
 // ------------------------------------------------------------------ eventos de la página
 function prepararEventos() {
-  $('btn-grabar').addEventListener('click', grabar);
-  $('btn-finalizar').addEventListener('click', finalizar);
-  $('btn-cancelar-grabacion').addEventListener('click', cancelarGrabacionOInterpretacion);
+  $('btn-escucha').addEventListener('click', alternarEscucha);
+  $('btn-cancelar-grabacion').addEventListener('click', cancelarInterpretacionActual);
   $('btn-confirmar').addEventListener('click', () => controlador.confirmar());
   $('btn-cancelar-propuesta').addEventListener('click', () => { controlador.cancelar('propuesta cancelada por el usuario'); ui.propuesta(null); });
   $('btn-rearmar').addEventListener('click', () => { controlador.rearmar(); ui.indicador('ia', iaLista() ? 'ok' : 'sin_proveedor'); actualizarControles(); });
@@ -449,7 +475,7 @@ function prepararEventos() {
     interpretar({ texto });
   });
   const detenerTodo = (motivo) => {
-    if (S.grabando) { audio.cancelar(); S.grabando = false; marcarGrabacion(false); }
+    S.cola = null;
     ia.cancelar();
     controlador.detener(motivo, { enviar: Boolean(S.sesion) });
     ui.propuesta(null);
@@ -463,7 +489,7 @@ function prepararEventos() {
 
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState !== 'hidden') return;
-    if (S.grabando) { audio.cancelar(); S.grabando = false; marcarGrabacion(false); }
+    pausarEscucha('página oculta');
     ia.cancelar();
     if (controlador.estado !== ESTADOS.DESARMADO || controlador.modo === MODOS.AWS) {
       controlador.ocultar(restAccesible());

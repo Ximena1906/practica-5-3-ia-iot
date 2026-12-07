@@ -23,7 +23,8 @@ export function validarForma(d) {
   const entOpc = (v) => v === null || Number.isInteger(v);
   if (!d || typeof d !== 'object' || typeof d.valido !== 'boolean' || !esTexto(d.transcripcion)
     || !(d.codigo === null || esTexto(d.codigo)) || !entOpc(d.codigo_numero) || !entOpc(d.duracion_ms)
-    || !esTexto(d.proveedor) || !Number.isInteger(d.latencia_ms)) {
+    || !esTexto(d.proveedor) || !Number.isInteger(d.latencia_ms)
+    || !(d.intencion === undefined || ['COMANDO', 'CONFIRMAR', 'CANCELAR', 'IGNORADO'].includes(d.intencion))) {
     throw new ErrorIA('JSON_INVALIDO', 'La respuesta del servicio de IA no tiene la forma esperada.');
   }
   return d;
@@ -81,13 +82,14 @@ export function crearClienteIA({ base = CONFIG.IA_BASE_URL, timeout = CONFIG.IA_
     /**
      * @param {{ proveedor: string, idVehiculo: number, audio?: {blob: Blob, mime: string, duracionMs: number}, texto?: string }} p
      */
-    async interpretar({ proveedor, idVehiculo, audio = null, texto = '' }) {
+    async interpretar({ proveedor, idVehiculo, audio = null, texto = '', palabraClave = '' }) {
       if (!/^[a-z]{2,20}$/.test(proveedor || '')) throw new ErrorIA('ENTRADA_INVALIDA', 'Proveedor no válido.');
       if (!Number.isInteger(idVehiculo)) throw new ErrorIA('ENTRADA_INVALIDA', 'Vehículo no válido.');
       if (Boolean(audio) === Boolean(texto)) throw new ErrorIA('ENTRADA_INVALIDA', 'Envía audio o texto de prueba.');
       const fd = new FormData();
       fd.append('proveedor', proveedor);
       fd.append('id_vehiculo', String(idVehiculo));
+      if (palabraClave) fd.append('palabra_clave', palabraClave);
       if (audio) {
         const base = audio.mime.split(';')[0];
         fd.append('audio', audio.blob, `voz.${EXT[base] || 'webm'}`);

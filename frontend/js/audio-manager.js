@@ -6,7 +6,7 @@
  * - Entrega la onda (dominio del tiempo) para dibujarla, sin conocer la interfaz.
  * No guarda el audio: el Blob se entrega a quien lo pidió y se descarta.
  */
-import { AUDIO } from './config.js';
+import { AUDIO, ESCUCHA } from './config.js';
 
 export class ErrorAudio extends Error {
   constructor(codigo, mensaje) {
@@ -145,6 +145,155 @@ export function crearGestorAudio({ alNivel = () => {}, alTerminar = () => {}, al
     cancelar() {
       cancelado = true;
       if (grabador?.state === 'recording') grabador.stop(); else { grabador = null; liberar(); }
+    },
+  };
+}
+
+
+/**
+ * Escucha manos libres: el micrófono queda abierto y cada frase se detecta sola por su energía (VAD),
+ * sin botón de «Finalizar». Se graba en ciclos cortos para conservar el inicio de la frase
+ * (la «C» de «Carrito») y para que ninguna grabación pase de 8 s.
+ *
+ * @param {{ alNivel?, alFrase?: (r) => void, alEstado?: (estado: 'esperando'|'hablando', info) => void, alError?, entorno? }} op
+ * alFrase recibe { blob, mime, duracionMs, bytes, vozMs, motivo: 'silencio'|'limite_tiempo'|'limite_tamano' }.
+ */
+export function crearEscucha({ alNivel = () => {}, alFrase = () => {}, alEstado = () => {}, alError = () => {}, entorno = globalThis, p = ESCUCHA } = {}) {
+  let flujo = null;
+  let contexto = null;
+  let analizador = null;
+  let reloj = null;
+  let mime = '';
+  let actual = null;           // { grabador, partes, bytes, inicio }
+  let fase = 'apagada';        // apagada | esperando | hablando
+  let ruido = p.UMBRAL_MIN / p.FACTOR_RUIDO;
+  let candidato = 0;           // desde cuándo hay voz (antes de confirmar el inicio)
+  let inicioVoz = 0;
+  let ultimaVoz = 0;
+  const ahora = () => entorno.performance.now();
+
+  function nuevoGrabador() {
+    const grabador = new entorno.MediaRecorder(flujo, { ...(mime ? { mimeType: mime } : {}), audioBitsPerSecond: AUDIO.BITS_POR_SEGUNDO });
+    const seg = { grabador, partes: [], bytes: 0, inicio: ahora(), entregar: false, motivo: 'silencio', vozMs: 0 };
+    grabador.addEventListener('dataavailable', (e) => {
+      if (!e.data?.size) return;
+      seg.partes.push(e.data);
+      seg.bytes += e.data.size;
+      if (seg === actual && fase === 'hablando' && seg.bytes > AUDIO.MAX_BYTES * 0.9) cerrarFrase('limite_tamano');
+    });
+    grabador.addEventListener('stop', () => {
+      if (!seg.entregar) return;                                   // ciclo sin voz: se descarta
+      const blob = new Blob(seg.partes, { type: grabador.mimeType || mime || 'audio/webm' });
+      seg.partes = [];
+      if (blob.size && blob.size <= AUDIO.MAX_BYTES) {
+        alFrase({ blob, mime: blob.type, duracionMs: Math.min(AUDIO.MAX_MS, Math.round(seg.fin - seg.inicio)), bytes: blob.size, vozMs: seg.vozMs, motivo: seg.motivo });
+      }
+    });
+    grabador.start(250);
+    actual = seg;
+  }
+
+  function reciclar() {                     // sin voz: descarta el ciclo y empieza otro
+    const viejo = actual;
+    nuevoGrabador();
+    try { viejo?.grabador.stop(); } catch { /* ya detenido */ }
+  }
+
+  function cerrarFrase(motivo) {
+    const seg = actual;
+    const vozMs = ultimaVoz - inicioVoz;
+    const entregar = vozMs >= p.VOZ_MIN_MS;
+    fase = 'esperando';
+    candidato = 0;
+    alEstado('esperando', { motivo, entregar });
+    if (!seg) return;
+    seg.fin = ahora();
+    seg.motivo = motivo;
+    seg.vozMs = Math.round(vozMs);
+    seg.entregar = entregar;
+    nuevoGrabador();
+    try { seg.grabador.stop(); } catch { /* ya detenido */ }
+  }
+
+  function analizar() {
+    if (!analizador || fase === 'apagada') return;
+    const onda = new Uint8Array(analizador.fftSize);
+    analizador.getByteTimeDomainData(onda);
+    let suma = 0;
+    for (const v of onda) { const x = (v - 128) / 128; suma += x * x; }
+    const nivel = Math.sqrt(suma / onda.length);
+    const t = ahora();
+    const umbral = Math.max(p.UMBRAL_MIN, ruido * p.FACTOR_RUIDO);
+    const voz = nivel > (fase === 'hablando' ? umbral * 0.6 : umbral);   // histéresis
+    alNivel(onda, nivel, umbral, fase);
+
+    if (fase === 'esperando') {
+      if (!voz) {
+        candidato = 0;
+        ruido = ruido * 0.95 + nivel * 0.05;                    // ruido de fondo (solo sin voz)
+        if (t - actual.inicio > p.CICLO_MS) reciclar();
+        return;
+      }
+      if (!candidato) candidato = t;
+      if (t - candidato >= p.INICIO_VOZ_MS) {
+        fase = 'hablando';
+        inicioVoz = candidato;
+        ultimaVoz = t;
+        alEstado('hablando', {});
+      }
+      return;
+    }
+    // hablando
+    if (voz) ultimaVoz = t;
+    if (t - actual.inicio >= AUDIO.MAX_MS - 150) cerrarFrase('limite_tiempo');
+    else if (t - ultimaVoz >= p.FIN_SILENCIO_MS) cerrarFrase('silencio');
+  }
+
+  function liberar() {
+    entorno.clearInterval(reloj); reloj = null;
+    const seg = actual; actual = null;
+    if (seg) { seg.entregar = false; try { seg.grabador.stop(); } catch { /* */ } }
+    flujo?.getTracks().forEach((pista) => pista.stop());
+    flujo = null;
+    try { contexto?.close(); } catch { /* */ }
+    contexto = null; analizador = null;
+  }
+
+  return {
+    get activa() { return fase !== 'apagada'; },
+    get fase() { return fase; },
+
+    /** Abre el micrófono (requiere un gesto del usuario la primera vez). */
+    async iniciar() {
+      if (fase !== 'apagada') return { mime };
+      const d = disponibilidad(entorno);
+      if (!d.seguro) throw new ErrorAudio('inseguro', 'El micrófono requiere HTTPS (o localhost).');
+      if (!d.api || !d.grabador) throw new ErrorAudio('sin_soporte', 'Este navegador no permite grabar audio.');
+      try {
+        flujo = await entorno.navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
+      } catch (e) { liberar(); throw traducirError(e); }
+      mime = elegirMime((m) => entorno.MediaRecorder.isTypeSupported(m));
+      const Ctx = entorno.AudioContext || entorno.webkitAudioContext;
+      if (!Ctx) { liberar(); throw new ErrorAudio('sin_soporte', 'Este navegador no permite analizar el audio.'); }
+      contexto = new Ctx();
+      try { await contexto.resume(); } catch { /* */ }
+      analizador = contexto.createAnalyser();
+      analizador.fftSize = 1024;
+      contexto.createMediaStreamSource(flujo).connect(analizador);
+      try { nuevoGrabador(); } catch { liberar(); throw new ErrorAudio('sin_soporte', 'MediaRecorder no admite el formato de audio.'); }
+      fase = 'esperando';
+      candidato = 0;
+      reloj = entorno.setInterval(analizar, p.INTERVALO_MS);
+      alEstado('esperando', { motivo: 'inicio' });
+      return { mime: actual.grabador.mimeType || mime };
+    },
+
+    /** Cierra el micrófono y descarta lo que se estuviera grabando. */
+    detener() {
+      if (fase === 'apagada') return;
+      fase = 'apagada';
+      liberar();
+      alEstado('apagada', {});
     },
   };
 }

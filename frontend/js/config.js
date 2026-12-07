@@ -42,6 +42,18 @@ export const AUDIO = Object.freeze({
   MIMES: ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus', 'audio/ogg'],
 });
 
+/** Escucha manos libres: detección de voz (VAD) en el navegador, sin botón de finalizar. */
+export const ESCUCHA = Object.freeze({
+  PALABRA_CLAVE: 'carrito',      // cada orden empieza con «Carrito, …»; DETENER no la necesita
+  INTERVALO_MS: 50,              // frecuencia del análisis de nivel
+  UMBRAL_MIN: 0.02,              // nivel RMS mínimo para considerar voz (0–1)
+  FACTOR_RUIDO: 3,               // voz = nivel > ruido de fondo × factor
+  INICIO_VOZ_MS: 120,            // voz sostenida para empezar una frase
+  FIN_SILENCIO_MS: 900,          // silencio que cierra la frase
+  VOZ_MIN_MS: 350,               // frases más cortas se descartan (golpes, clics)
+  CICLO_MS: 4000,                // sin voz, el grabador se reinicia: así cada frase cabe en 8 s
+});
+
 export const CONTROL = Object.freeze({
   DURACION_MIN_MS: 500,          // duración simulada acotada (contrato de la práctica)
   DURACION_MAX_MS: 1000,

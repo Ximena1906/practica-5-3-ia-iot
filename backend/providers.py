@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -54,18 +55,18 @@ class ResultadoCrudo:
 
 # ----------------------------------------------------------------- instrucción común
 FRASES_EJEMPLO = {
-    "AVANZAR": "avanza, ve hacia adelante, camina",
-    "RETROCEDER": "retrocede, regresa, echa reversa, ve hacia atrás",
-    "GIRAR_IZQUIERDA": "gira a la izquierda, voltea a la izquierda, dobla a la izquierda",
-    "GIRAR_DERECHA": "gira a la derecha, voltea a la derecha, dobla a la derecha",
-    "SUBIR_BRAZO": "sube el brazo, levanta la pala, eleva la garra",
-    "BAJAR_BRAZO": "baja el brazo, baja la pala, desciende la garra",
+    "AVANZAR": "avanza, ve hacia adelante, camina, sigue derecho, échale para adelante, lo contrario de retroceder",
+    "RETROCEDER": "retrocede, regresa, echa reversa, ve hacia atrás, échate para atrás, lo contrario de avanzar",
+    "GIRAR_IZQUIERDA": "gira a la izquierda, voltea a la izquierda, da vuelta a la izquierda, lo contrario de girar a la derecha",
+    "GIRAR_DERECHA": "gira a la derecha, voltea a la derecha, da vuelta a la derecha, lo contrario de girar a la izquierda",
+    "SUBIR_BRAZO": "sube el brazo, levanta la pala, alza la garra, lo contrario de bajar el brazo",
+    "BAJAR_BRAZO": "baja el brazo, baja la pala, desciende la garra, lo contrario de subir el brazo",
     "MOVER_IZQUIERDA": "mueve la cabina a la izquierda, desplázate a la izquierda sin girar",
     "MOVER_DERECHA": "mueve la cabina a la derecha, desplázate a la derecha sin girar",
-    "DETENER": "detente, alto, frena, para, stop",
-    "LUCES": "enciende las luces, prende las luces, apaga las luces",
-    "BOCINA": "toca la bocina, pita, suena la bocina",
-    "VELOCIDAD": "cambia la velocidad, acelera",
+    "DETENER": "detente, alto, frena, párale, quieto, ya estuvo, no te muevas, ya no avances, deja de moverte",
+    "LUCES": "enciende las luces, prende las luces, apaga las luces, pon las luces",
+    "BOCINA": "toca la bocina, pita, suena el claxon, pítale",
+    "VELOCIDAD": "cambia la velocidad, acelera, más rápido",
 }
 
 
@@ -76,8 +77,9 @@ def construir_instruccion(permitidos: dict[str, ComandoCatalogo]) -> str:
         desc = (cmd.descripcion or "").split("(")[0].strip()
         lineas.append(f'- "{nombre}": {desc}' + (f" Ejemplos: {ejemplos}." if ejemplos else ""))
     catalogo = "\n".join(lineas)
-    return f"""Eres el intérprete de voz de una excavadora IoT de juguete. Recibes UNA instrucción hablada
-en español (México) y respondes SOLO con un objeto JSON, sin texto adicional.
+    return f"""Eres el intérprete de voz de una excavadora IoT de juguete llamada «Carrito». Recibes UNA instrucción
+hablada en español de México (a veces informal) y respondes SOLO con un objeto JSON, sin texto adicional.
+La palabra «Carrito» al inicio es solo la palabra de activación: ignórala al interpretar.
 
 Catálogo autorizado (usa exactamente uno de estos nombres en "codigo"):
 {catalogo}
@@ -85,16 +87,20 @@ Catálogo autorizado (usa exactamente uno de estos nombres en "codigo"):
 Formato JSON obligatorio (exactamente estas claves):
 {{"valido": true|false, "transcripcion": "<lo que dijo la persona>", "codigo": "<NOMBRE>"|null, "duracion_ms": <entero>, "motivo": "<razón breve si valido es false>"|null}}
 
-Reglas:
-1. "valido" es true solo si la persona pide claramente UN movimiento del catálogo.
-2. Rechaza (valido false, codigo null): negaciones ("no avances"), órdenes múltiples ("avanza y gira"),
-   instrucciones ambiguas ("muévete", "ve para allá", "izquierda" sin verbo), conversación casual,
-   preguntas, silencio, ruido o audio incompleto, y cualquier cosa fuera del catálogo.
-3. Girar = rotar sobre su eje (GIRAR_*). Mover/desplazar la cabina o de lado sin girar = MOVER_*.
-4. "duracion_ms": {DURACION_MIN_MS} si dice "un poco" o "poquito", {DURACION_MAX_MS} si dice "más" o "bastante",
+Cómo interpretar:
+1. Entiende la INTENCIÓN aunque la frase sea indirecta, coloquial o compleja: sinónimos, modismos y
+   opuestos («haz lo contrario de avanzar» = RETROCEDER, «lo opuesto a subir el brazo» = BAJAR_BRAZO,
+   «échate pa'trás» = RETROCEDER, «dale vuelta para la derecha» = GIRAR_DERECHA).
+2. Si la persona pide dejar de moverse o niega un movimiento («no te muevas», «ya no avances»,
+   «deja de girar», «párale», «ya estuvo»), responde DETENER. Una negación NUNCA produce otro movimiento.
+3. valido=false y codigo=null para: órdenes múltiples («avanza y luego gira», «sube y baja el brazo»),
+   frases ambiguas sin dirección clara («muévete», «ve para allá»), conversación, preguntas, ruido,
+   silencio, audio incompleto o cualquier cosa fuera del catálogo.
+4. Girar = rotar sobre su eje (GIRAR_*). Mover/desplazar la cabina o de lado sin girar = MOVER_*.
+5. "duracion_ms": {DURACION_MIN_MS} si dice "un poco" o "poquito", {DURACION_MAX_MS} si dice "más", "bastante" o "mucho",
    700 en cualquier otro caso. Nunca fuera de {DURACION_MIN_MS}–{DURACION_MAX_MS}.
-5. Nunca generes rutas, URLs, SQL, código ni comandos que no estén en el catálogo.
-6. "transcripcion" es el texto literal reconocido, en español."""
+6. Nunca generes rutas, URLs, SQL, código ni comandos que no estén en el catálogo.
+7. "transcripcion" es el texto literal reconocido, en español."""
 
 
 # ----------------------------------------------------------------- interfaz
@@ -115,6 +121,10 @@ class Proveedor(ABC):
 
     @abstractmethod
     def interpretar_texto(self, texto: str, instruccion: str, timeout_s: float) -> ResultadoCrudo: ...
+
+    def transcribir(self, wav: bytes, timeout_s: float) -> str | None:
+        """Solo voz → texto. None = el proveedor interpreta el audio directamente (Gemini)."""
+        return None
 
     def exigir_configuracion(self) -> None:
         if not self.configurado:
@@ -233,16 +243,21 @@ class ProveedorGroq(Proveedor):
             raise RespuestaInvalida("Groq devolvió una respuesta vacía.")
         return contenido
 
-    def interpretar_audio(self, wav: bytes, instruccion: str, timeout_s: float) -> ResultadoCrudo:
+    PISTA_STT = "Carrito, avanza. Carrito, retrocede. Carrito, gira a la derecha. Carrito, sube el brazo. Carrito, detente. Carrito, confirma."
+
+    def transcribir(self, wav: bytes, timeout_s: float) -> str:
         self.exigir_configuracion()
         cliente = self._cliente_groq(timeout_s)
-        inicio = time.monotonic()
         try:
-            t = cliente.audio.transcriptions.create(file=("voz.wav", wav), model=self.modelo_stt,
-                                                    language="es", response_format="json", temperature=0)
+            t = cliente.audio.transcriptions.create(file=("voz.wav", wav), model=self.modelo_stt, language="es",
+                                                    response_format="json", temperature=0, prompt=self.PISTA_STT)
         except Exception as e:
             raise self._traducir(e, "transcripción") from e
-        texto = (getattr(t, "text", "") or "").strip()
+        return (getattr(t, "text", "") or "").strip()
+
+    def interpretar_audio(self, wav: bytes, instruccion: str, timeout_s: float) -> ResultadoCrudo:
+        inicio = time.monotonic()
+        texto = self.transcribir(wav, timeout_s)
         if not texto:
             # Sin voz: no se gasta una llamada al chat.
             return ResultadoCrudo(json.dumps({"valido": False, "transcripcion": "", "codigo": None,
@@ -302,6 +317,12 @@ class ProveedorSimulado(Proveedor):
             return json.dumps({"valido": True, "transcripcion": "avanza", "codigo": "AVANZAR", "duracion_ms": 9000})
         if "__negativa__" in texto:
             return json.dumps({"valido": True, "transcripcion": "avanza", "codigo": "AVANZAR", "duracion_ms": -5})
+        if re.search(r"\b(no|ya no|deja de)\b", f" {t} ") or "quieto" in t or "parale" in t:
+            return json.dumps({"valido": True, "transcripcion": texto, "codigo": "DETENER", "duracion_ms": 500, "motivo": None})
+        if "contrario de avanzar" in t or "opuesto a avanzar" in t:
+            return json.dumps({"valido": True, "transcripcion": texto, "codigo": "RETROCEDER", "duracion_ms": 700, "motivo": None})
+        if "contrario de subir" in t:
+            return json.dumps({"valido": True, "transcripcion": texto, "codigo": "BAJAR_BRAZO", "duracion_ms": 700, "motivo": None})
         for codigo, claves in self.REGLAS:
             if any(normalizar(c) in t for c in claves):
                 dur = 500 if "poco" in t else 1000 if (" mas" in f" {t}" or "bastante" in t) else 700
@@ -309,9 +330,13 @@ class ProveedorSimulado(Proveedor):
         return json.dumps({"valido": False, "transcripcion": texto, "codigo": None, "duracion_ms": 0,
                            "motivo": "No es un movimiento del catálogo."})
 
+    def transcribir(self, wav: bytes, timeout_s: float) -> str:
+        self.exigir_configuracion()
+        return os.getenv("IA_SIMULADO_AUDIO", "Carrito, avanza")
+
     def interpretar_audio(self, wav: bytes, instruccion: str, timeout_s: float) -> ResultadoCrudo:
         self.exigir_configuracion()
-        texto = os.getenv("IA_SIMULADO_AUDIO", "avanza")
+        texto = os.getenv("IA_SIMULADO_AUDIO", "Carrito, avanza")
         return ResultadoCrudo(self._responder(texto, timeout_s), texto)
 
     def interpretar_texto(self, texto: str, instruccion: str, timeout_s: float) -> ResultadoCrudo:

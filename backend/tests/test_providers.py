@@ -64,6 +64,7 @@ def test_groq_whisper_y_chat_json(groq_p, falso):
     assert rutas[0].endswith("/audio/transcriptions") and rutas[1].endswith("/chat/completions")
     multipart = falso.peticiones[0]["cuerpo"]
     assert b"whisper-large-v3-turbo" in multipart and b'name="language"' in multipart and b"\r\nes\r\n" in multipart
+    assert b'name="prompt"' in multipart and b"Carrito" in multipart          # pista para reconocer la palabra
     chat = json.loads(falso.peticiones[1]["cuerpo"])
     assert chat["response_format"] == {"type": "json_object"} and chat["model"] == "chat-prueba"
     assert chat["messages"][1]["content"] == "avanza un poco"

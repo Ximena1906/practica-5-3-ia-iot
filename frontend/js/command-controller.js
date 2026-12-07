@@ -62,6 +62,7 @@ export function crearControlador({ adaptador = null, alEvento = () => {}, ahora 
   let enVuelo = false;
   let movimientoHasta = 0;
   let relojMovimiento = null;
+  let retorno = null;             // estado al que se vuelve si la frase escuchada se ignora
 
   const emitir = (ev) => alEvento(ev);
   const reposo = () => (modo === MODOS.AWS ? ESTADOS.LISTO : ESTADOS.DESARMADO);
@@ -77,6 +78,16 @@ export function crearControlador({ adaptador = null, alEvento = () => {}, ahora 
     propuesta = null;
   }
   const detenerCodigo = () => catalogo.get('DETENER')?.codigo;
+  const propuestaVigente = () => Boolean(propuesta && ahora() <= propuesta.expira);
+  function volver(motivo = '') {
+    let destino = retorno;
+    retorno = null;
+    if (destino === ESTADOS.PROPUESTA && !propuestaVigente()) { descartarPropuesta('caducó'); destino = null; }
+    if (destino === ESTADOS.CONFIRMADO && !(movimientoHasta > ahora() || enVuelo)) destino = null;
+    if (![ESTADOS.PROPUESTA, ESTADOS.CONFIRMADO].includes(destino)) destino = reposo();
+    if (destino !== ESTADOS.PROPUESTA && propuesta) descartarPropuesta(motivo || 'cancelada');
+    cambiar(destino, motivo);
+  }
 
   async function enviarDetener(motivo) {
     const codigo = detenerCodigo();
@@ -129,9 +140,13 @@ export function crearControlador({ adaptador = null, alEvento = () => {}, ahora 
 
     puedeGrabar() { return [ESTADOS.DESARMADO, ESTADOS.LISTO, ESTADOS.PROPUESTA, ESTADOS.CONFIRMADO].includes(estado); },
 
+    /**
+     * La escucha detectó voz. La propuesta vigente NO se descarta: la frase puede ser «Carrito, confirma»
+     * o simple ruido de fondo (sin palabra de activación), y entonces se vuelve al estado anterior.
+     */
     iniciarGrabacion() {
       if (!api.puedeGrabar()) return false;
-      descartarPropuesta('nueva grabación');
+      retorno = estado;
       ticket += 1;
       cambiar(ESTADOS.GRABANDO);
       return true;
@@ -140,13 +155,13 @@ export function crearControlador({ adaptador = null, alEvento = () => {}, ahora 
     cancelarGrabacion(motivo = 'grabación cancelada') {
       if (estado !== ESTADOS.GRABANDO) return;
       ticket += 1;
-      cambiar(reposo(), motivo);
+      volver(motivo);
     },
 
-    /** Desde GRABANDO (audio) o desde reposo (texto de prueba). Devuelve el ticket a usar en la respuesta. */
+    /** Desde GRABANDO (audio) o desde reposo/propuesta (texto de prueba). Devuelve el ticket de la respuesta. */
     iniciarInterpretacion() {
       if (estado !== ESTADOS.GRABANDO && !api.puedeGrabar()) return null;
-      descartarPropuesta('nueva interpretación');
+      if (estado !== ESTADOS.GRABANDO) retorno = estado;
       ticket += 1;
       cambiar(ESTADOS.INTERPRETANDO);
       return ticket;
@@ -155,23 +170,53 @@ export function crearControlador({ adaptador = null, alEvento = () => {}, ahora 
     cancelarInterpretacion(motivo = 'interpretación cancelada') {
       if (estado !== ESTADOS.INTERPRETANDO) return;
       ticket += 1;
-      cambiar(reposo(), motivo);
+      volver(motivo);
     },
 
+    /**
+     * Resultado del servicio de IA según su intención:
+     *   IGNORADO  (sin palabra de activación / silencio) → vuelve al estado anterior sin tocar nada.
+     *   CONFIRMAR («Carrito, confirma») → confirma la propuesta vigente (confirmación explícita por voz).
+     *   CANCELAR  («Carrito, cancela»)  → descarta la propuesta vigente.
+     *   COMANDO → valida; DETENER se ejecuta de inmediato; lo demás queda como PROPUESTA.
+     */
     recibirPropuesta(datos, t) {
-      if (t !== ticket || estado !== ESTADOS.INTERPRETANDO) { emitir({ tipo: 'aviso', mensaje: 'Propuesta tardía ignorada.' }); return null; }
+      if (t !== ticket || estado !== ESTADOS.INTERPRETANDO) { emitir({ tipo: 'aviso', mensaje: 'Respuesta tardía de la IA ignorada.' }); return null; }
+      const intencion = datos?.intencion || 'COMANDO';
+      if (intencion === 'IGNORADO') {
+        emitir({ tipo: 'ignorado', motivo: datos.motivo || 'sin palabra de activación', datos });
+        volver();
+        return { ok: false, ignorado: true };
+      }
+      if (intencion === 'CONFIRMAR') {
+        if (propuestaVigente()) {
+          emitir({ tipo: 'aviso', mensaje: `Confirmación por voz: «${datos.transcripcion}».` });
+          cambiar(ESTADOS.PROPUESTA, 'confirmación por voz');
+          api.confirmar();
+        } else {
+          emitir({ tipo: 'aviso', mensaje: 'Dijiste «confirma», pero no hay una propuesta vigente.' });
+          volver();
+        }
+        return { ok: true, intencion };
+      }
+      if (intencion === 'CANCELAR') {
+        if (propuesta) { descartarPropuesta('cancelada por voz'); cambiar(reposo(), 'propuesta cancelada por voz'); } else volver();
+        return { ok: true, intencion };
+      }
       const v = validarPropuesta(datos, catalogo.size ? catalogo : new Map());
       if (!v.ok) {
+        descartarPropuesta('nueva instrucción');
         emitir({ tipo: 'rechazo', motivo: v.motivo, datos });
         cambiar(reposo(), 'propuesta rechazada');
         return v;
       }
       if (v.detener) {                              // DETENER no espera confirmación
-        emitir({ tipo: 'aviso', mensaje: 'La IA propuso DETENER: se ejecuta de inmediato (no requiere confirmación).' });
+        emitir({ tipo: 'aviso', mensaje: 'DETENER por voz: se ejecuta de inmediato (no requiere confirmación).' });
         cambiar(reposo(), 'DETENER por voz');
         api.detener('DETENER por voz');
         return v;
       }
+      descartarPropuesta('reemplazada por una nueva instrucción');
       propuesta = { comando: v.comando, transcripcion: datos.transcripcion, datos, expira: ahora() + CONTROL.PROPUESTA_VIGENTE_MS };
       cambiar(ESTADOS.PROPUESTA);
       emitir({ tipo: 'propuesta', propuesta });
@@ -190,7 +235,9 @@ export function crearControlador({ adaptador = null, alEvento = () => {}, ahora 
 
     /** Confirmación explícita de la propuesta vigente: una sola orden. */
     async confirmar() {
-      if (estado !== ESTADOS.PROPUESTA || !propuesta) { emitir({ tipo: 'aviso', mensaje: 'No hay una propuesta vigente que confirmar.' }); return false; }
+      const escuchando = estado === ESTADOS.GRABANDO || estado === ESTADOS.INTERPRETANDO;
+      if (!propuesta || (estado !== ESTADOS.PROPUESTA && !escuchando)) { emitir({ tipo: 'aviso', mensaje: 'No hay una propuesta vigente que confirmar.' }); return false; }
+      if (escuchando) ticket += 1;                // la frase en curso ya no aplica: se ignora su resultado
       if (ahora() > propuesta.expira) { descartarPropuesta('caducó'); cambiar(reposo(), 'la propuesta caducó'); return false; }
       if (enVuelo || api.movimientoActivo) { emitir({ tipo: 'aviso', mensaje: 'Hay un movimiento activo: espera o pulsa DETENER.' }); return false; }
       const { comando } = propuesta;
@@ -256,6 +303,10 @@ export function crearControlador({ adaptador = null, alEvento = () => {}, ahora 
 
     /** Caducidad de la propuesta. Llamar periódicamente. */
     revisar() {
+      if (propuesta && ahora() > propuesta.expira && [ESTADOS.GRABANDO, ESTADOS.INTERPRETANDO].includes(estado)) {
+        descartarPropuesta('caducó sin confirmar');
+        return;
+      }
       if (estado === ESTADOS.PROPUESTA && propuesta && ahora() > propuesta.expira) {
         descartarPropuesta('caducó sin confirmar');
         cambiar(reposo(), 'la propuesta caducó sin confirmar');

@@ -21,7 +21,7 @@ MAX_BYTES = 2 * 1024 * 1024
 MAX_MS = 8000
 TOLERANCIA_MS = 400            # MediaRecorder corta unos milisegundos después del límite
 MIN_MS = 300
-UMBRAL_SILENCIO_DBFS = -45.0   # energía RMS por debajo de esto = silencio
+UMBRAL_SILENCIO_DBFS = -42.0   # la ventana de 50 ms más fuerte por debajo de esto = silencio
 
 # MIME base permitido → extensión que se usa al pasar el archivo a FFmpeg
 MIME_PERMITIDOS = {
@@ -139,7 +139,13 @@ def medir_wav(wav: bytes) -> tuple[int, float]:
     duracion_ms = int(total * 1000 / tasa) if tasa else 0
     if not muestras:
         return duracion_ms, -120.0
-    rms = math.sqrt(sum(m * m for m in muestras) / len(muestras))
+    # Nivel = la ventana de 50 ms más fuerte. Con escucha manos libres la grabación incluye silencio antes
+    # y después de la frase; el promedio de todo el archivo la confundiría con silencio.
+    ventana = max(1, int(tasa * canales * 0.05)) if tasa else len(muestras)
+    rms = 0.0
+    for i in range(0, len(muestras), ventana):
+        trozo = muestras[i:i + ventana]
+        rms = max(rms, math.sqrt(sum(m * m for m in trozo) / len(trozo)))
     dbfs = 20 * math.log10(rms / 32768) if rms > 0 else -120.0
     return duracion_ms, round(dbfs, 1)
 

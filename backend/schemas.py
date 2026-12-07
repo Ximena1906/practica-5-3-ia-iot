@@ -60,6 +60,9 @@ class RespuestaInterpretacion(BaseModel):
     proveedor: str
     modelo: str
     entrada: Literal["audio", "texto"]
+    intencion: Literal["COMANDO", "CONFIRMAR", "CANCELAR", "IGNORADO"] = Field(
+        default="COMANDO", description="IGNORADO = no se dijo la palabra de activación; CONFIRMAR/CANCELAR = respuesta a una propuesta")
+    activacion: bool | None = Field(default=None, description="Si se exigió palabra de activación: ¿se detectó?")
     latencia_ms: int
     id_solicitud: str
 
@@ -79,37 +82,49 @@ def normalizar(texto: str) -> str:
 
 NEGACION = re.compile(r"\b(no|nunca|jamas|tampoco|ni)\b")
 
-# Verbos/órdenes de acción: si aparecen dos o más, la instrucción es múltiple (se rechaza).
-ACCIONES = [
-    r"\bavanz\w*", r"\bcamin\w*", r"\bsigue\b",
-    r"\bretroce\w*", r"\bregres\w*", r"\breversa\w*",
-    r"\bgir\w*", r"\bvolte\w*", r"\bdobl\w*",
-    r"\bsub\w*", r"\blevant\w*", r"\belev\w*",
-    r"\bbaj(a|e|ar|en|ala|alo)\b", r"\bdesciend\w*",
-    r"\bmuev\w*", r"\bmover\b", r"\bdesplaz\w*",
-    r"\bdeten\w*", r"\balto\b", r"\bfren\w*", r"\bstop\b", r"\bpar(a|ar|ate)\b(?! (adelante|atras|arriba|abajo|la|el|los|las))",
-    r"\benciend\w*", r"\bprend\w*", r"\bapag\w*",
-    r"\btoca\b", r"\bpit\w*", r"\bsuena\b",
-    r"\bacelera\w*", r"\bcambia\w*",
-]
-_ACCIONES = [re.compile(p) for p in ACCIONES]
-CONECTORES = re.compile(r"\b(y luego|y despues|despues|luego|y tambien|ademas|mientras|al mismo tiempo|primero)\b")
+# Acciones agrupadas por familia. Dos familias DISTINTAS en una frase = instrucción múltiple (se rechaza).
+# Repetir la misma («detente, detente», «gira, gira a la derecha») no cuenta como múltiple.
+FAMILIAS = {
+    "avanzar": r"\b(avanz\w*|camin\w*|sigue)\b",
+    "retroceder": r"\b(retroce\w*|regres\w*|reversa\w*)\b",
+    "girar": r"\b(gir\w*|volte\w*|dobl\w*)\b",
+    "subir": r"\b(sub\w*|levant\w*|elev\w*|alz\w*)\b",
+    "bajar": r"\b(baj(a|e|ar|en|ala|alo|ale)|desciend\w*)\b",
+    "mover": r"\b(muev\w*|mover|desplaz\w*)\b",
+    "detener": r"\b(deten\w*|alto|fren\w*|stop|quiet\w*|par(a|ar|ate|ale)\b(?! (adelante|atras|arriba|abajo|la|el|los|las|alla|aca)))",
+    "luces": r"\b(enciend\w*|prend\w*|apag\w*)\b",
+    "bocina": r"\b(toca|pit\w*|suena)\b",
+    "velocidad": r"\b(acelera\w*|cambia\w*)\b",
+}
+_FAMILIAS = {k: re.compile(v) for k, v in FAMILIAS.items()}
+# «luego luego» (de inmediato, en México) no es secuencia; «y luego» / «después» sí.
+CONECTORES = re.compile(r"\b(y luego|y despues|despues de|y tambien|ademas|mientras|al mismo tiempo|primero)\b")
+
+
+def familias(texto_normal: str) -> set[str]:
+    return {k for k, p in _FAMILIAS.items() if p.search(texto_normal)}
 
 
 def contar_acciones(texto_normal: str) -> int:
-    return sum(len(p.findall(texto_normal)) for p in _ACCIONES)
+    return len(familias(texto_normal))
 
 
-def revisar_transcripcion(transcripcion: str) -> str | None:
-    """Motivo de rechazo según reglas propias, o None si no hay objeción."""
+def revisar_transcripcion(transcripcion: str, codigo: str | None = None) -> str | None:
+    """Motivo de rechazo según reglas propias, o None si no hay objeción.
+
+    Una negación nunca produce MOVIMIENTO: solo se acepta si la propuesta es DETENER
+    («no te muevas», «ya no avances»), que únicamente reduce el riesgo.
+    """
     t = normalizar(transcripcion)
     if len(t) < 2:
         return "No se reconoció voz (silencio o audio incompleto)."
-    if NEGACION.search(t):
-        return "La instrucción contiene una negación; no se interpreta como orden."
-    acciones = contar_acciones(t)
-    if acciones >= 2 or (acciones >= 1 and CONECTORES.search(t)):
+    fams = familias(t)
+    if len(fams) >= 2 and not (codigo == "DETENER" and fams <= {"detener", "avanzar", "retroceder", "girar", "mover", "subir", "bajar"} and NEGACION.search(t)):
         return "Instrucción múltiple: di un solo movimiento a la vez."
+    if fams and CONECTORES.search(t):
+        return "Instrucción múltiple: di un solo movimiento a la vez."
+    if NEGACION.search(t) and codigo != "DETENER":
+        return "La instrucción contiene una negación; una negación nunca genera movimiento."
     return None
 
 
@@ -153,7 +168,7 @@ def validar_propuesta(propuesta: PropuestaIA, permitidos: dict[str, ComandoCatal
     def rechazo(motivo: str) -> dict:
         return {**base, "valido": False, "motivo": motivo}
 
-    objecion = revisar_transcripcion(transcripcion)
+    objecion = revisar_transcripcion(transcripcion, (propuesta.codigo or "").strip() if propuesta.valido else None)
     if objecion:
         return rechazo(objecion)
     if not propuesta.valido:

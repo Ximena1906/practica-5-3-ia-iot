@@ -35,7 +35,7 @@ def test_cada_codigo_del_catalogo(cliente, frase, codigo):
     assert isinstance(j["codigo_numero"], int) and 500 <= j["duracion_ms"] <= 1000
 
 
-@pytest.mark.parametrize("frase", ["no avances", "avanza y gira a la derecha", "hola, ¿cómo estás?", "teletransportate", "muévete"])
+@pytest.mark.parametrize("frase", ["avanza y gira a la derecha", "hola, ¿cómo estás?", "teletransportate", "muévete", "sube y baja el brazo"])
 def test_rechazos_sin_comando(cliente, frase):
     j = pedir(cliente, texto=frase).json()
     assert j["valido"] is False and j["codigo"] is None and j["codigo_numero"] is None and j["motivo"]
@@ -129,3 +129,62 @@ def test_cors_solo_origen_autorizado(cliente):
 
 def test_token_no_se_refleja(cliente):
     assert TOKEN not in pedir(cliente, texto="avanza").text
+
+
+# ---------------------------------------------------------------- frases complejas y negaciones
+@pytest.mark.parametrize("frase,codigo", [("no avances", "DETENER"), ("ya no te muevas", "DETENER"), ("párale", "DETENER"),
+                                          ("haz lo contrario de avanzar", "RETROCEDER"), ("lo contrario de subir el brazo", "BAJAR_BRAZO")])
+def test_frases_complejas(cliente, frase, codigo):
+    j = pedir(cliente, texto=frase).json()
+    assert j["valido"] and j["codigo"] == codigo, j
+
+
+# ---------------------------------------------------------------- palabra de activación
+def test_sin_palabra_se_ignora_sin_consultar_ia(cliente, monkeypatch):
+    llamadas = []
+    prov = main.PROVEEDORES["simulado"]
+    monkeypatch.setattr(prov, "interpretar_texto", lambda *a: llamadas.append(a))
+    j = pedir(cliente, texto="avanza", palabra_clave="carrito").json()
+    assert j["intencion"] == "IGNORADO" and j["activacion"] is False and not j["valido"] and not llamadas
+
+
+@pytest.mark.parametrize("frase", ["Carrito, gira a la derecha", "carito gira a la derecha", "Oye carrito, gira a la derecha", "Karrito gira a la derecha"])
+def test_con_palabra(cliente, frase):
+    j = pedir(cliente, texto=frase, palabra_clave="carrito").json()
+    assert j["valido"] and j["codigo"] == "GIRAR_DERECHA" and j["activacion"] is True and j["intencion"] == "COMANDO"
+
+
+@pytest.mark.parametrize("frase,intencion", [("Carrito, confirma", "CONFIRMAR"), ("carrito sí", "CONFIRMAR"), ("Carrito, hazlo", "CONFIRMAR"),
+                                             ("Carrito, cancela", "CANCELAR"), ("carrito no", "CANCELAR"), ("Carrito, olvídalo", "CANCELAR")])
+def test_confirmar_y_cancelar_por_voz(cliente, frase, intencion, monkeypatch):
+    monkeypatch.setattr(main.PROVEEDORES["simulado"], "interpretar_texto", lambda *a: pytest.fail("no debe llamar a la IA"))
+    j = pedir(cliente, texto=frase, palabra_clave="carrito").json()
+    assert j["intencion"] == intencion and not j["valido"] and j["codigo"] is None
+
+
+@pytest.mark.parametrize("frase", ["detente", "¡Alto!", "frena", "párate ya", "Carrito, detente"])
+def test_detener_sin_palabra_y_sin_ia(cliente, frase, monkeypatch):
+    monkeypatch.setattr(main.PROVEEDORES["simulado"], "interpretar_texto", lambda *a: pytest.fail("no debe llamar a la IA"))
+    j = pedir(cliente, texto=frase, palabra_clave="carrito").json()
+    assert j["valido"] and j["codigo"] == "DETENER" and j["codigo_numero"] == 9
+
+
+def test_solo_la_palabra(cliente):
+    j = pedir(cliente, texto="Carrito", palabra_clave="carrito").json()
+    assert j["intencion"] == "IGNORADO" and j["activacion"] is True
+
+
+def test_palabra_invalida(cliente):
+    assert pedir(cliente, texto="Carrito avanza", palabra_clave="car rito; drop").status_code == 422
+
+
+def test_audio_con_palabra(cliente, webm_tono, monkeypatch):
+    monkeypatch.setenv("IA_SIMULADO_AUDIO", "Carrito, sube el brazo")
+    j = pedir(cliente, palabra_clave="carrito", duracion_ms="1200", files={"audio": ("voz.webm", webm_tono, "audio/webm")}).json()
+    assert j["valido"] and j["codigo"] == "SUBIR_BRAZO" and j["activacion"] is True
+
+
+def test_audio_conversacion_de_fondo_ignorada(cliente, webm_tono, monkeypatch):
+    monkeypatch.setenv("IA_SIMULADO_AUDIO", "y entonces le dije que avanzara")
+    j = pedir(cliente, palabra_clave="carrito", duracion_ms="1200", files={"audio": ("voz.webm", webm_tono, "audio/webm")}).json()
+    assert j["intencion"] == "IGNORADO" and not j["valido"]

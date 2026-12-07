@@ -58,9 +58,21 @@ def test_tipos_erroneos_o_campos_extra(crudo):
 
 
 @pytest.mark.parametrize("frase", ["no avances", "nunca gires", "no, sube el brazo", "ni avances ni retrocedas"])
-def test_negaciones(frase):
-    assert "negación" in revisar_transcripcion(frase)
+def test_negaciones_nunca_generan_movimiento(frase):
+    assert "negación" in revisar_transcripcion(frase, "AVANZAR")
     assert validar_propuesta(propuesta(transcripcion=frase), PERMITIDOS)["valido"] is False
+
+
+@pytest.mark.parametrize("frase", ["no avances", "ya no te muevas", "no gires", "deja de avanzar, no avances"])
+def test_negacion_hacia_detener_se_acepta(frase):
+    r = validar_propuesta(propuesta(transcripcion=frase, codigo="DETENER", duracion_ms=0), PERMITIDOS)
+    assert r["valido"] and r["codigo"] == "DETENER"
+
+
+def test_repetir_la_misma_accion_no_es_multiple():
+    assert revisar_transcripcion("detente, detente", "DETENER") is None
+    assert revisar_transcripcion("gira, gira a la derecha") is None
+    assert revisar_transcripcion("avanza luego luego") is None
 
 
 @pytest.mark.parametrize("frase", ["avanza y gira a la derecha", "sube el brazo y luego baja", "gira a la izquierda, después avanza",
@@ -71,7 +83,8 @@ def test_ordenes_multiples(frase):
 
 @pytest.mark.parametrize("frase", ["avanza", "avanza hacia adelante", "gira a la derecha", "mueve la cabina a la izquierda",
                                    "sube el brazo", "baja la pala", "detente", "alto", "enciende las luces", "toca la bocina",
-                                   "cambia la velocidad", "echa reversa", "levanta la garra un poco", "para"])
+                                   "cambia la velocidad", "echa reversa", "levanta la garra un poco", "para",
+                                   "haz lo contrario de avanzar", "carrito, échate para atrás", "dale vuelta para la derecha"])
 def test_frases_simples_no_se_objetan(frase):
     assert revisar_transcripcion(frase) is None
 

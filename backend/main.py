@@ -34,8 +34,9 @@ load_dotenv(Path(__file__).with_name(".env"))
 
 import audio as audio_mod  # noqa: E402  (después de cargar .env)
 from providers import ErrorProveedor, RespuestaInvalida, TiempoAgotado, construir_instruccion, registro  # noqa: E402
-from schemas import (DURACION_MAX_MS, DURACION_MIN_MS, ErrorJsonIA, RespuestaInterpretacion,  # noqa: E402
-                     analizar_json, catalogo_voz, validar_propuesta)
+from schemas import (DURACION_DETENER_MS, DURACION_MAX_MS, DURACION_MIN_MS, ErrorJsonIA, PropuestaIA,  # noqa: E402
+                     RespuestaInterpretacion, analizar_json, catalogo_voz, normalizar, validar_propuesta)
+from activacion import PALABRA_VALIDA, Analisis, analizar  # noqa: E402
 
 log = logging.getLogger("voz_ia")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -51,8 +52,8 @@ def entero_env(nombre: str, defecto: int) -> int:
 API_INTERNA = os.getenv("API_INTERNA_URL", "http://127.0.0.1:8000").rstrip("/")
 CORS = [o.strip() for o in os.getenv("CORS_ORIGENES", "https://ximena1906.github.io,http://localhost:5500,http://127.0.0.1:5500").split(",") if o.strip()]
 IA_TIMEOUT_S = float(os.getenv("IA_TIMEOUT_S", "15"))
-LIMITE_MINUTO = entero_env("LIMITE_POR_MINUTO", 10)
-LIMITE_DIA = entero_env("LIMITE_POR_DIA", 200)
+LIMITE_MINUTO = entero_env("LIMITE_POR_MINUTO", 20)
+LIMITE_DIA = entero_env("LIMITE_POR_DIA", 600)
 MAX_TEXTO = 200
 ROOT_PATH = os.getenv("ROOT_PATH", "")
 
@@ -232,6 +233,7 @@ async def interpretar(
     audio: UploadFile | None = File(default=None, description="Grabación (webm/ogg/mp4/mp3/wav), máx. 2 MB y 8 s"),
     duracion_ms: int | None = Form(default=None, ge=0, le=60_000, description="Duración medida por el navegador"),
     texto: str | None = Form(default=None, max_length=MAX_TEXTO, description="Entrada de texto de PRUEBA (sin micrófono)"),
+    palabra_clave: str | None = Form(default=None, max_length=20, description="Palabra de activación exigida (p. ej. carrito)"),
     actor: dict = Depends(actor_actual),
 ):
     inicio = time.monotonic()
@@ -242,6 +244,9 @@ async def interpretar(
     if not prov.configurado:
         raise ErrorServicio(503, "PROVEEDOR_NO_CONFIGURADO", f"{prov.nombre} no está configurado en el servidor.")
     texto = (texto or "").strip()
+    palabra = normalizar(palabra_clave or "")
+    if palabra and not PALABRA_VALIDA.match(palabra):
+        raise ErrorServicio(422, "ENTRADA_INVALIDA", "Palabra de activación no válida (3–20 letras).")
     if (audio is None) == (not texto):
         raise ErrorServicio(422, "ENTRADA_INVALIDA", "Envía audio o texto de prueba (uno de los dos).")
 
@@ -259,11 +264,49 @@ async def interpretar(
     base = {"proveedor": prov.id, "modelo": prov.modelo, "entrada": "audio" if audio is not None else "texto",
             "id_solicitud": id_solicitud}
 
-    def responder(resultado: dict) -> RespuestaInterpretacion:
+    def responder(resultado: dict, intencion: str = "COMANDO", activacion: bool | None = None) -> RespuestaInterpretacion:
         lat = int((time.monotonic() - inicio) * 1000)
-        log.info("solicitud=%s actor=%s proveedor=%s entrada=%s valido=%s codigo=%s %d ms", id_solicitud,
-                 actor["_clave"], prov.id, base["entrada"], resultado["valido"], resultado.get("codigo"), lat)
-        return RespuestaInterpretacion(**resultado, **base, latencia_ms=lat)
+        log.info("solicitud=%s actor=%s proveedor=%s entrada=%s intencion=%s valido=%s codigo=%s %d ms", id_solicitud,
+                 actor["_clave"], prov.id, base["entrada"], intencion, resultado["valido"], resultado.get("codigo"), lat)
+        return RespuestaInterpretacion(**resultado, **base, intencion=intencion, activacion=activacion, latencia_ms=lat)
+
+    def sin_comando(transcripcion: str, motivo: str | None, intencion: str, activacion: bool | None):
+        return responder({"valido": False, "transcripcion": transcripcion[:400], "codigo": None, "codigo_numero": None,
+                          "duracion_ms": None, "motivo": motivo}, intencion, activacion)
+
+    def detener_directo(transcripcion: str, activacion: bool | None):
+        cmd = permitidos.get("DETENER")
+        if cmd is None:
+            return sin_comando(transcripcion, "DETENER no está en el catálogo.", "COMANDO", activacion)
+        return responder({"valido": True, "transcripcion": transcripcion[:400], "codigo": cmd.nombre, "codigo_numero": cmd.codigo,
+                          "duracion_ms": DURACION_DETENER_MS, "motivo": "DETENER reconocido sin consultar a la IA."}, "COMANDO", activacion)
+
+    def resolver_sin_ia(transcripcion: str, a: Analisis):
+        """Palabra de activación, confirmar/cancelar y DETENER se resuelven sin gastar cuota."""
+        if a.intencion == "IGNORADO":
+            return sin_comando(transcripcion, a.motivo, "IGNORADO", a.activacion)
+        if a.intencion in ("CONFIRMAR", "CANCELAR"):
+            return sin_comando(transcripcion, None, a.intencion, a.activacion)
+        if a.detener_directo:
+            return detener_directo(transcripcion, a.activacion)
+        return None
+
+    async def llamar(funcion, *args):
+        async with concurrencia:
+            try:
+                return await asyncio.wait_for(asyncio.to_thread(funcion, *args), timeout=IA_TIMEOUT_S + 3)
+            except asyncio.TimeoutError as e:
+                raise ErrorServicio(TiempoAgotado.http, TiempoAgotado.codigo, f"{prov.nombre} no respondió en {IA_TIMEOUT_S:.0f} s.") from e
+            except ErrorProveedor as e:
+                log.warning("solicitud=%s proveedor=%s error=%s", id_solicitud, prov.id, e.codigo)
+                raise ErrorServicio(e.http, e.codigo, e.mensaje, 30 if e.http == 429 else None) from e
+
+    def validar_json(crudo) -> PropuestaIA:
+        try:
+            return analizar_json(crudo.json_texto)
+        except ErrorJsonIA as e:
+            log.warning("solicitud=%s proveedor=%s JSON inválido", id_solicitud, prov.id)
+            raise ErrorServicio(RespuestaInvalida.http, RespuestaInvalida.codigo, f"La IA devolvió un JSON inválido: {e}") from e
 
     wav = None
     if audio is not None:
@@ -274,33 +317,37 @@ async def interpretar(
         finally:
             datos = b""                                    # no se conserva el audio original
         if norm.silencio:
-            return responder({"valido": False, "transcripcion": "", "codigo": None, "codigo_numero": None,
-                              "duracion_ms": None, "motivo": f"Silencio o voz muy baja ({norm.nivel_dbfs} dBFS); no se consultó a la IA."})
+            return sin_comando("", f"Silencio o voz muy baja ({norm.nivel_dbfs} dBFS); no se consultó a la IA.",
+                               "IGNORADO" if palabra else "COMANDO", False if palabra else None)
         wav = norm.wav
 
     instruccion = construir_instruccion(permitidos)
-    async with concurrencia:
-        try:
-            if wav is not None:
-                tarea = asyncio.to_thread(prov.interpretar_audio, wav, instruccion, IA_TIMEOUT_S)
-            else:
-                tarea = asyncio.to_thread(prov.interpretar_texto, texto, instruccion, IA_TIMEOUT_S)
-            crudo = await asyncio.wait_for(tarea, timeout=IA_TIMEOUT_S + 3)
-        except asyncio.TimeoutError as e:
-            raise ErrorServicio(TiempoAgotado.http, TiempoAgotado.codigo, f"{prov.nombre} no respondió en {IA_TIMEOUT_S:.0f} s.") from e
-        except ErrorProveedor as e:
-            log.warning("solicitud=%s proveedor=%s error=%s", id_solicitud, prov.id, e.codigo)
-            raise ErrorServicio(e.http, e.codigo, e.mensaje, 30 if e.http == 429 else None) from e
-        finally:
-            wav = None
-
     try:
-        propuesta = analizar_json(crudo.json_texto)
-    except ErrorJsonIA as e:
-        log.warning("solicitud=%s proveedor=%s JSON inválido", id_solicitud, prov.id)
-        raise ErrorServicio(RespuestaInvalida.http, RespuestaInvalida.codigo, f"La IA devolvió un JSON inválido: {e}") from e
-    stt = crudo.transcripcion_stt if base["entrada"] == "audio" else texto
-    return responder(validar_propuesta(propuesta, permitidos, stt))
+        # 1) Texto: de la entrada de prueba o de la transcripción (Whisper) cuando el proveedor la separa.
+        transcripcion = texto
+        if wav is not None:
+            stt = await llamar(prov.transcribir, wav, IA_TIMEOUT_S)
+            if stt is not None:
+                transcripcion = stt
+                if not stt:
+                    return sin_comando("", "No se reconoció voz.", "IGNORADO" if palabra else "COMANDO", False if palabra else None)
+        if transcripcion:
+            a = analizar(transcripcion, palabra)
+            atajo = resolver_sin_ia(transcripcion, a)
+            if atajo is not None:
+                return atajo
+            crudo = await llamar(prov.interpretar_texto, transcripcion, instruccion, IA_TIMEOUT_S)
+            return responder(validar_propuesta(validar_json(crudo), permitidos, transcripcion), "COMANDO", a.activacion)
+        # 2) Audio directo al modelo multimodal (Gemini): la transcripción viene en su JSON.
+        crudo = await llamar(prov.interpretar_audio, wav, instruccion, IA_TIMEOUT_S)
+        propuesta = validar_json(crudo)
+        a = analizar(propuesta.transcripcion, palabra)
+        atajo = resolver_sin_ia(propuesta.transcripcion, a)
+        if atajo is not None:
+            return atajo
+        return responder(validar_propuesta(propuesta, permitidos), "COMANDO", a.activacion)
+    finally:
+        wav = None
 
 
 @app.exception_handler(HTTPException)

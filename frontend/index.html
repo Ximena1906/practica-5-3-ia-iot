@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="description" content="Control por voz del Carrito IoT con IA (Gemini o Groq), REST y WebSockets en AWS (práctica 5.3).">
+  <meta name="theme-color" content="#120f16">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' https://cdn.jsdelivr.net; font-src 'self' https://cdn.jsdelivr.net; img-src 'self' data:; media-src 'self' blob:; connect-src 'self' https://carrito-ximena.duckdns.org wss://carrito-ximena.duckdns.org; object-src 'none'; base-uri 'self'; form-action 'none'">
+  <meta name="referrer" content="strict-origin-when-cross-origin">
+  <title>Voz IA · Práctica 5.3 · Carrito IoT</title>
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css"
+        integrity="sha384-QWTKZyjpPEjISv5WaRU9OFeRpok6YctnYmDr5pNlyT2bRjXh0JMhjY6hW+ALEwIH" crossorigin="anonymous">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css"
+        integrity="sha384-XGjxtQfXaH2tnPFa9x+ruJTuLE3Aa6LhHSWRr1XeTyhezb4abCG4ccI5AkVDxqC+" crossorigin="anonymous">
+  <link rel="stylesheet" href="css/styles.css">
+</head>
+<body>
+  <a class="saltar visually-hidden-focusable" href="#principal">Saltar al contenido</a>
+
+  <header class="barra">
+    <div class="marca">
+      <img src="assets/favicon.svg" alt="" width="38" height="38">
+      <div>
+        <h1>Voz IA</h1>
+        <p>Control por voz con IA · Carrito IoT · Práctica 5.3</p>
+      </div>
+    </div>
+    <ul class="indicadores" aria-label="Estado de los servicios">
+      <li class="indicador" id="ind-ia" data-estado="sin_verificar"><span class="ind-titulo">IA</span><span class="ind-valor">Sin verificar</span></li>
+      <li class="indicador" id="ind-wss" data-estado="inactivo"><span class="ind-titulo">WSS</span><span class="ind-valor">Sin sesión</span></li>
+      <li class="indicador" id="ind-api" data-estado="sin_verificar"><span class="ind-titulo">API AWS</span><span class="ind-valor">Sin verificar</span></li>
+      <li class="indicador" id="ind-rds" data-estado="sin_verificar"><span class="ind-titulo">RDS</span><span class="ind-valor">Sin verificar</span></li>
+    </ul>
+    <div class="sesion">
+      <span id="sesion-chip" class="chip-sesion" hidden><i class="bi bi-person-check" aria-hidden="true"></i> <span id="sesion-texto"></span></span>
+      <button id="btn-sesion" class="btn btn-contorno btn-sm" type="button"><i class="bi bi-box-arrow-in-right" aria-hidden="true"></i> <span>Iniciar sesión</span></button>
+    </div>
+  </header>
+
+  <p class="aviso-privacidad" role="note"><i class="bi bi-shield-lock" aria-hidden="true"></i>
+    Tu voz se envía al proveedor de IA elegido (Google o Groq) para interpretarla; el servidor no guarda el audio ni la transcripción.
+    Graba solo tu voz, no a otras personas. El vehículo físico no está conectado.</p>
+
+  <main id="principal" class="tablero" tabindex="-1">
+    <div class="columna">
+      <!-- ================= Micrófono ================= -->
+      <section class="tarjeta" aria-labelledby="t-microfono">
+        <div class="tarjeta-cab">
+          <h2 id="t-microfono"><i class="bi bi-mic" aria-hidden="true"></i> Micrófono</h2>
+          <span id="estado-grabacion" class="dato-suave" aria-live="polite">Listo para grabar</span>
+        </div>
+        <div class="onda-marco">
+          <canvas id="onda" class="onda" width="640" height="120" role="img" aria-label="Onda de audio del micrófono"></canvas>
+          <div class="tiempo"><div id="tiempo-barra"></div></div>
+          <span id="tiempo-texto" class="tiempo-texto">0.0 / 8.0 s</span>
+        </div>
+        <div class="fila-botones">
+          <button id="btn-grabar" class="btn btn-rosa btn-grande" type="button"><i class="bi bi-record-circle" aria-hidden="true"></i> Grabar</button>
+          <button id="btn-finalizar" class="btn btn-contorno btn-grande" type="button" disabled><i class="bi bi-stop-circle" aria-hidden="true"></i> Finalizar</button>
+          <button id="btn-cancelar-grabacion" class="btn btn-contorno btn-grande" type="button" disabled><i class="bi bi-x-circle" aria-hidden="true"></i> Cancelar</button>
+        </div>
+        <div class="fila-proveedor">
+          <label for="sel-proveedor" class="form-label mb-0">Proveedor de IA</label>
+          <select id="sel-proveedor" class="form-select form-select-sm"></select>
+        </div>
+        <p id="mic-aviso" class="aviso-mic" role="alert" hidden></p>
+
+        <details id="caja-texto" class="caja-texto">
+          <summary><i class="bi bi-keyboard" aria-hidden="true"></i> Entrada de texto de PRUEBA (sin micrófono)</summary>
+          <p class="dato-suave mb-2">Solo para probar cuando no hay micrófono o se negó el permiso. La instrucción escrita pasa por la misma IA y las mismas validaciones.</p>
+          <form id="form-texto" class="fila-texto" novalidate>
+            <label for="texto-prueba" class="visually-hidden">Instrucción escrita de prueba</label>
+            <input id="texto-prueba" class="form-control" maxlength="200" autocomplete="off" placeholder="p. ej. «gira a la derecha»">
+            <button id="btn-texto" class="btn btn-contorno" type="submit"><i class="bi bi-send" aria-hidden="true"></i> Interpretar</button>
+          </form>
+        </details>
+      </section>
+
+      <!-- ================= Propuesta ================= -->
+      <section class="tarjeta" aria-labelledby="t-propuesta">
+        <div class="tarjeta-cab">
+          <h2 id="t-propuesta"><i class="bi bi-stars" aria-hidden="true"></i> Propuesta de la IA</h2>
+          <span id="propuesta-caduca" class="dato-suave"></span>
+        </div>
+        <dl class="propuesta" aria-live="polite">
+          <div><dt>Instrucción reconocida</dt><dd id="p-transcripcion">—</dd></div>
+          <div><dt>Intención propuesta</dt><dd id="p-intencion">—</dd></div>
+          <div><dt>Código real</dt><dd id="p-codigo">—</dd></div>
+          <div><dt>Duración simulada</dt><dd id="p-duracion">—</dd></div>
+        </dl>
+        <p id="p-motivo" class="p-motivo" hidden></p>
+        <details class="json-detalle">
+          <summary>JSON recibido</summary>
+          <pre id="p-json" class="json">—</pre>
+        </details>
+        <div class="fila-botones mt-2">
+          <button id="btn-confirmar" class="btn btn-confirmar btn-grande" type="button" disabled><i class="bi bi-check2-circle" aria-hidden="true"></i> Confirmar</button>
+          <button id="btn-cancelar-propuesta" class="btn btn-contorno btn-grande" type="button" disabled><i class="bi bi-x-lg" aria-hidden="true"></i> Cancelar</button>
+        </div>
+      </section>
+    </div>
+
+    <div class="columna">
+      <!-- ================= Control ================= -->
+      <section class="tarjeta" aria-labelledby="t-control">
+        <div class="tarjeta-cab">
+          <h2 id="t-control"><i class="bi bi-joystick" aria-hidden="true"></i> Control</h2>
+          <span id="estado-control" class="estado" data-estado="DESARMADO">DESARMADO</span>
+        </div>
+        <p id="estado-motivo" class="dato-suave">Modo local: la IA interpreta y la confirmación se simula, sin enviar.</p>
+        <div class="fila-botones">
+          <div class="form-check form-switch interruptor">
+            <input class="form-check-input" type="checkbox" role="switch" id="sw-envio" disabled>
+            <label class="form-check-label" for="sw-envio">Enviar a AWS</label>
+          </div>
+          <button id="btn-rearmar" class="btn btn-contorno btn-sm" type="button" hidden><i class="bi bi-arrow-counterclockwise" aria-hidden="true"></i> Rearmar</button>
+        </div>
+        <p id="ayuda-envio" class="dato-suave">Desactivado = modo local. Para habilitarlo: sesión, catálogo, API y WSS en línea.</p>
+        <button id="btn-detener" class="btn btn-detener w-100" type="button"><i class="bi bi-stop-circle-fill" aria-hidden="true"></i> DETENER <kbd>Esc</kbd></button>
+        <p class="dato-suave mt-2 mb-0">DETENER no pasa por la IA: se envía directo a la API y cancela cualquier propuesta.</p>
+      </section>
+
+      <!-- ================= Cadena ================= -->
+      <section class="tarjeta" aria-labelledby="t-cadena">
+        <div class="tarjeta-cab"><h2 id="t-cadena"><i class="bi bi-diagram-3" aria-hidden="true"></i> Transcripción → propuesta → HTTP → WSS</h2></div>
+        <ol class="cadena">
+          <li><span class="cad-titulo">1 · Transcripción</span><span id="cad-transcripcion" class="cad-valor">—</span></li>
+          <li><span class="cad-titulo">2 · Propuesta IA</span><span id="cad-propuesta" class="cad-valor">—</span></li>
+          <li><span class="cad-titulo">3 · Solicitud HTTP</span><span id="cad-http" class="cad-valor">—</span></li>
+          <li><span class="cad-titulo">4 · Evento WSS</span><span id="cad-wss" class="cad-valor">—</span></li>
+          <li><span class="cad-titulo">Correlación</span><span id="cad-correlacion" class="cad-valor">—</span></li>
+        </ol>
+        <dl class="latencias">
+          <div><dt>IA</dt><dd id="lat-ia">—</dd></div>
+          <div><dt>HTTP</dt><dd id="lat-http">—</dd></div>
+          <div><dt>HTTP → WSS</dt><dd id="lat-wss">—</dd></div>
+        </dl>
+        <p class="dato-suave mb-0">Un evento WSS confirma que la API registró y publicó la orden, no que el vehículo físico se movió.</p>
+      </section>
+
+      <!-- ================= Frases ================= -->
+      <section class="tarjeta" aria-labelledby="t-frases">
+        <div class="tarjeta-cab"><h2 id="t-frases"><i class="bi bi-chat-square-quote" aria-hidden="true"></i> Frases y códigos reales</h2></div>
+        <div class="table-responsive">
+          <table class="table table-sm tabla">
+            <thead><tr><th scope="col">Di, por ejemplo…</th><th scope="col">Comando</th><th scope="col">Código</th></tr></thead>
+            <tbody id="frases-cuerpo"></tbody>
+          </table>
+        </div>
+        <p class="dato-suave mb-0">Se rechazan negaciones («no avances»), órdenes múltiples («avanza y gira»), frases ambiguas, conversación y silencio.</p>
+      </section>
+    </div>
+
+    <div class="columna ancha">
+      <!-- ================= Consola ================= -->
+      <section class="tarjeta consola-tarjeta" aria-labelledby="t-consola">
+        <div class="tarjeta-cab">
+          <h2 id="t-consola"><i class="bi bi-terminal" aria-hidden="true"></i> Consola</h2>
+          <button id="btn-caida-wss" class="btn btn-contorno btn-sm" type="button" disabled><i class="bi bi-plug" aria-hidden="true"></i> Simular caída WSS</button>
+          <button id="btn-limpiar" class="btn btn-contorno btn-sm" type="button"><i class="bi bi-eraser" aria-hidden="true"></i> Limpiar</button>
+        </div>
+        <ol id="consola" class="consola" aria-live="polite" aria-relevant="additions"></ol>
+      </section>
+    </div>
+  </main>
+
+  <!-- En el teléfono, DETENER siempre visible sin desplazarse -->
+  <button id="btn-detener-flotante" class="btn btn-detener detener-flotante" type="button" aria-label="DETENER (siempre visible)"><i class="bi bi-stop-circle-fill" aria-hidden="true"></i> DETENER</button>
+
+  <footer class="pie">
+    Desarrollado por <strong>Ximena Nava Escamilla</strong> · Implementación de soluciones IoT · TecNM Campus Pachuca · 2026 ·
+    IA: Google Gemini / Groq (planes gratuitos) · el audio no se almacena
+  </footer>
+
+  <dialog id="dialogo-sesion" class="dialogo" aria-labelledby="t-sesion">
+    <form id="form-sesion" method="dialog" novalidate>
+      <h2 id="t-sesion"><i class="bi bi-person-lock" aria-hidden="true"></i> Sesión con la API</h2>
+      <p class="dato-suave">Usa tu cuenta de la plataforma (Administrador o Comprador) o prueba como Invitado (3 min, comandos restringidos).</p>
+      <label class="form-label" for="sesion-usuario">Usuario</label>
+      <input class="form-control" id="sesion-usuario" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required>
+      <label class="form-label mt-2" for="sesion-clave">Contraseña</label>
+      <input class="form-control" id="sesion-clave" name="password" type="password" autocomplete="current-password" required>
+      <p id="sesion-error" class="error-form" role="alert"></p>
+      <div class="dialogo-acciones">
+        <button id="btn-invitado" class="btn btn-contorno" type="button"><i class="bi bi-stopwatch" aria-hidden="true"></i> Probar como Invitado</button>
+        <span class="flex-grow-1"></span>
+        <button id="btn-sesion-cancelar" class="btn btn-contorno" type="button">Cancelar</button>
+        <button id="btn-sesion-entrar" class="btn btn-rosa" type="submit">Entrar</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,18 @@
+# Secretos: nunca se suben (las claves de Gemini/Groq viven solo en el .env de EC2)
+.env
+.env.*
+!.env.example
+*.pem
+# Entornos y cachés
+.venv/
+venv/
+__pycache__/
+.pytest_cache/
+node_modules/
+backend/logs/
+.DS_Store
+Thumbs.db
+# Audio de pruebas (no se guardan grabaciones)
+*.webm
+*.wav
+*.m4a

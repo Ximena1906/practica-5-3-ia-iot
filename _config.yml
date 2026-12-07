@@ -1,0 +1,8 @@
+# GitHub Pages (Deploy from a branch: main / root) publica SOLO el frontend y la redirección de la raíz.
+exclude:
+  - backend
+  - tests
+  - docs
+  - README.md
+  - package.json
+  - "*.py"
